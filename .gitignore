@@ -20,3 +20,6 @@ psevdocode
 CLAUDE.md
 .claude/
 !requirements-test.txt
+
+!integration/lessons.csv
+!integration/expected.json
