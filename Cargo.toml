@@ -12,7 +12,7 @@ csv = "1"
 encoding_rs = "0.8"
 arc-swap = "1"
 anyhow = "1"
-rusqlite = { version = "0.37", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -20,7 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 twilight-gateway = { version = "0.16", default-features = false, features = ["rustls-ring", "rustls-platform-verifier", "zlib-stock"] }
-imap = "2"
+imap = "=3.0.0-alpha.15"
 native-tls = "0.2"
 lettre = "0.11"
 mail-parser = "0.11"

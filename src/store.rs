@@ -87,12 +87,24 @@ impl Store {
 }
 
 fn save(conn: &Connection, rows: &[Lesson]) -> Result<i64> {
-    conn.execute("INSERT INTO versions(row_count) VALUES (?)", [rows.len()])?;
+    conn.execute(
+        "INSERT INTO versions(row_count) VALUES (?)",
+        [i64::try_from(rows.len())?],
+    )?;
     let id = conn.last_insert_rowid();
     let mut insert = conn.prepare("INSERT INTO lessons VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
     for (i, r) in rows.iter().enumerate() {
         insert.execute(params![
-            id, i, r.day, r.slot, r.group, r.subgroup, r.teacher, r.kind, r.topic, r.subject,
+            id,
+            i64::try_from(i)?,
+            r.day,
+            r.slot,
+            r.group,
+            r.subgroup,
+            r.teacher,
+            r.kind,
+            r.topic,
+            r.subject,
             r.room
         ])?;
     }
@@ -113,7 +125,7 @@ fn restore(conn: &Connection) -> Result<Snapshot> {
     if id == 0 {
         return Ok(Snapshot::default());
     }
-    let expected: usize =
+    let expected: i64 =
         conn.query_row("SELECT row_count FROM versions WHERE id=?", [id], |row| {
             row.get(0)
         })?;
@@ -137,7 +149,7 @@ fn restore(conn: &Connection) -> Result<Snapshot> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
-        rows.len() == expected && rows.is_sorted(),
+        rows.len() == usize::try_from(expected)? && rows.is_sorted(),
         "invalid active snapshot"
     );
     Ok(Snapshot::build(id, rows, schedule::today()))

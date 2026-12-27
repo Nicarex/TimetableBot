@@ -1,10 +1,6 @@
 name: Tests
 
 on:
-  push:
-    branches: [rewrite/rust]
-  pull_request:
-    branches: [master, rewrite/rust]
   workflow_call:
 
 permissions:
@@ -30,9 +26,9 @@ jobs:
           SUITE: ${{ matrix.suite }}
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app -e SUITE python:3.14 sh -ec '
-            python -m pip install -r requirements-test.txt
+            python -m pip install -c requirements.lock -r requirements-test.txt
             if [ "$SUITE" = integration ]; then
-              python -m pip install -r requirements.txt
+              python -m pip install -c requirements.lock -r requirements.txt
               python -m pip check
             fi
             python -m pytest -q "$SUITE"
@@ -55,17 +51,34 @@ jobs:
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable test --locked --all-targets
 
-      - name: Compare Rust exports with Python fixtures
+      - name: Compare exports and profiles without delivery
         run: |
           cargo +stable build --locked
-          python3 -m venv "$RUNNER_TEMP/export-tests"
-          source "$RUNNER_TEMP/export-tests/bin/activate"
-          python -m pip install -r requirements-test.txt "$(grep '^icalendar==' requirements.txt)"
-          python -m pytest -q integration/rust_exports.py
+          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
+            python -m pip install -r requirements.lock
+            python -m pip check
+            python -m pytest -q integration/rust_exports.py integration/rust_shadow.py
+          '
 
-      - name: Compare Python and Rust profiles without delivery
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact commit
+        run: |
+          git init -q
+          git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - name: Check Python lock and audit with OSV
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
-            python -m pip install -r requirements.txt -r requirements-test.txt
-            python -m pytest -q integration/rust_shadow.py
+            python -m pip install uv==0.14.0 pip-audit==2.10.1
+            cp requirements.lock /tmp/expected
+            uv pip compile --python-version 3.14 requirements.txt requirements-test.txt -o requirements.lock
+            diff -u /tmp/expected requirements.lock
+            pip-audit -s osv --strict --no-deps --disable-pip -r requirements.lock
           '
+      - name: Audit Cargo.lock with RustSec
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit

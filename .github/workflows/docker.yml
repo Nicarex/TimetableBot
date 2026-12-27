@@ -1,12 +1,10 @@
-name: Docker Build & Push
+name: Container
 
 on:
   push:
-    branches: [master]
-
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+    branches: [master, rewrite/rust]
+  pull_request:
+    branches: [master, rewrite/rust]
 
 permissions:
   contents: read
@@ -15,30 +13,42 @@ jobs:
   test:
     uses: ./.github/workflows/tests.yml
 
-  build-and-push:
+  verify:
+    if: github.event_name != 'push' || github.ref != 'refs/heads/master'
     runs-on: ubuntu-latest
-    needs: test
-    permissions:
-      contents: read
-      packages: write
-
     steps:
       - name: Checkout exact commit
         run: |
           git init -q
           git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
+      - run: bash .github/check-image.sh
 
-      - name: Log in to GitHub Container Registry
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }} -u ${{ github.actor }} --password-stdin
-
-      - name: Build and push Docker image
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Checkout exact commit
         run: |
-          IMAGE_ID="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}"
-          # lowercase the image name (GHCR requirement)
-          IMAGE_ID=$(echo "$IMAGE_ID" | tr '[:upper:]' '[:lower:]')
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-
-          docker build -t "$IMAGE_ID:latest" -t "$IMAGE_ID:sha-$SHORT_SHA" .
-          docker push "$IMAGE_ID:latest"
-          docker push "$IMAGE_ID:sha-$SHORT_SHA"
+          git init -q
+          git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - run: bash .github/check-image.sh
+      - name: Publish tested image and record digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="sha-$GITHUB_SHA"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag timetablebot:check "$image:$tag"
+          docker push "$image:$tag"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$tag")
+          [[ "$ref" == "$image"@sha256:* ]]
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "TimetableBot ${GITHUB_SHA:0:12}" --notes "$ref"
