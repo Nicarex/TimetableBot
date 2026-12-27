@@ -59,7 +59,7 @@ impl Targets {
     }
 }
 
-fn validate_profile(platform: &str, id: &str) -> Result<()> {
+pub(crate) fn validate_profile(platform: &str, id: &str) -> Result<()> {
     ensure!(
         matches!(
             platform,

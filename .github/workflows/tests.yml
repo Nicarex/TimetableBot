@@ -62,3 +62,10 @@ jobs:
           source "$RUNNER_TEMP/export-tests/bin/activate"
           python -m pip install -r requirements-test.txt "$(grep '^icalendar==' requirements.txt)"
           python -m pytest -q integration/rust_exports.py
+
+      - name: Compare Python and Rust profiles without delivery
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
+            python -m pip install -r requirements.txt -r requirements-test.txt
+            python -m pytest -q integration/rust_shadow.py
+          '

@@ -3,6 +3,7 @@ mod config;
 mod database;
 mod export;
 mod lesson;
+mod migration;
 mod queue;
 mod schedule;
 mod store;
@@ -33,7 +34,6 @@ async fn main() -> Result<ExitCode> {
         .with_ansi(false)
         .init();
 
-    info!(directory = ?config.data_dir, "Opening local storage");
     if let Err(err) = run(config).await {
         error!(error = ?err, "{}", if std::env::args_os().len()==1 {"Storage check failed"} else {"Command failed"});
         return Ok(ExitCode::FAILURE);
@@ -42,9 +42,27 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run(config: Config) -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [cmd, path, options @ ..] if cmd == "migrate-users" => {
+            ensure!(
+                options.is_empty() || matches!(options,[flag] if flag=="--apply"),
+                "expected migrate-users SOURCE [--apply]"
+            );
+            return migration::migrate(config.data_dir, path.into(), !options.is_empty()).await;
+        }
+        [cmd, path, date, count, files @ ..] if cmd == "shadow" && !files.is_empty() => {
+            let (date, _) = period_date("current", std::slice::from_ref(date))?;
+            return migration::shadow(path.into(), date, count.parse()?, files.to_vec()).await;
+        }
+        [cmd, ..] if matches!(cmd.as_str(), "migrate-users" | "shadow") => {
+            bail!("expected migrate-users SOURCE [--apply] or shadow SOURCE DATE ROWS FILE...")
+        }
+        _ => {}
+    }
+    info!(directory = ?config.data_dir, "Opening local storage");
     let db = Database::open(config.data_dir.clone()).await?;
     let store = Store::open(db).await?;
-    let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "serve" => adapters::serve(store, config.data_dir).await?,
         [] => info!(

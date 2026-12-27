@@ -34,6 +34,16 @@ impl Database {
     }
 }
 
+pub(crate) fn check_current(conn: &Connection) -> Result<()> {
+    let id: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        id == APPLICATION_ID && version == SCHEMA_VERSION,
+        "expected current Rust database"
+    );
+    Ok(())
+}
+
 fn initialize(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let id: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
