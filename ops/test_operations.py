@@ -125,3 +125,97 @@ def test_missing_archive_and_mail_retry(tmp_path, monkeypatch):
     monkeypatch.setattr(ops, "notify", sent.append)
     ops.monitor(archive)
     assert len(sent) == 1 and "26 часов" in sent[0]
+
+
+def test_calendar_refresh_only_updates_registered_changes(tmp_path, monkeypatch):
+    from ops import refresh
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("""
+            ATTACH ':memory:' AS registry;
+            CREATE TABLE registry.calendars(group_id,teacher);
+            CREATE TABLE schedule_changes(entity,name,version);
+            INSERT INTO registry.calendars VALUES('А101',NULL),(NULL,'Петров');
+            INSERT INTO schedule_changes VALUES ('teacher','Петров',1),
+                ('group','А101',2), ('group','Б102',2), ('teacher','Петров',3);
+        """)
+        assert refresh.registered(db, 1, 2) == ["А101.ics"]
+    name = "А101.ics"
+    old = tmp_path / "old"
+    new = tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    (old / name).write_bytes(b"old")
+    (new / name).write_bytes(b"new")
+    calls = []
+    sha = refresh.file_id(b"old")
+
+    def mock_api(token, path, body=None, method=None):
+        if path == "ref/heads/main":
+            return {"object": {"sha": "parent"}}
+        if path == "trees/parent?recursive=1":
+            return {"sha": "base", "truncated": False, "tree": [
+                {"type": "blob", "path": "calendars/" + name, "sha": sha}]}
+        calls.append((path, body, method))
+        return {"sha": "updated"}
+
+    monkeypatch.setattr(refresh, "api", mock_api)
+    refresh.publish("test", old, new, [name], 2)
+    assert [c[0] for c in calls] == ["trees", "commits", "refs/heads/main"]
+    assert calls[-1][1]["force"] is False
+    calls.clear()
+    sha = refresh.file_id(b"new")
+    refresh.publish("test", old, new, [name], 2)
+    assert not calls
+    sha = refresh.file_id(b"edited")
+    with pytest.raises(RuntimeError):
+        refresh.publish("test", old, new, [name], 2)
+    assert not calls
+
+
+def test_calendar_snapshot_retry_and_checkpoint(tmp_path, monkeypatch):
+    from ops import refresh
+
+    monkeypatch.setattr(refresh, "ROOT", tmp_path)
+    monkeypatch.setattr(refresh.os, "chown", lambda *args: None)
+    monkeypatch.setattr(refresh.os, "umask", lambda *args: None)
+    for path in ("ops", "data", "source", "staging", "published"):
+        (tmp_path / path).mkdir()
+    state = tmp_path / "ops/calendar-version"
+    state.write_text("1")
+    with sqlite3.connect(tmp_path / "source/calendars_list.db") as db:
+        db.executescript("CREATE TABLE calendars(group_id,teacher); INSERT INTO calendars VALUES ('A',NULL);")
+    with sqlite3.connect(tmp_path / "data/timetablebot.db") as db:
+        db.executescript("""
+            CREATE TABLE active(version);
+            INSERT INTO active VALUES (2);
+            CREATE TABLE schedule_changes(entity,name,version);
+            INSERT INTO schedule_changes VALUES ('group','A',2);
+        """)
+
+    def render(args, **kwargs):
+        with sqlite3.connect(tmp_path / "staging/schedule.db") as snap:
+            assert snap.execute("SELECT version FROM active").fetchone() == (2,)
+        destination = tmp_path / "staging/refresh-2"
+        destination.mkdir()
+        (destination / "A.ics").write_bytes(b"calendar")
+
+    monkeypatch.setattr(refresh.subprocess, "run", render)
+    monkeypatch.setattr(refresh.subprocess, "check_output", lambda *a, **kw: b'{"Items":{"github_token":"test"}}')
+    attempts = []
+
+    def publish(token, old, destination, names, version):
+        attempts.append((names, version))
+        if len(attempts) == 1:
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(refresh, "publish", publish)
+    refresh.refresh(False)
+    with pytest.raises(RuntimeError, match="offline"):
+        refresh.refresh(True)
+    assert state.read_text() == "1"
+    refresh.refresh(True)
+    refresh.refresh(True)
+    assert attempts == [(["A.ics"], 2)] * 2
+    assert state.read_text() == "2"
+    assert (tmp_path / "published/A.ics").read_bytes() == b"calendar"
