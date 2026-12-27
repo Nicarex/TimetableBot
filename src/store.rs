@@ -1,0 +1,132 @@
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use arc_swap::ArcSwap;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::{
+    database::Database,
+    lesson::{self, Lesson},
+    schedule::{self, Key, Snapshot},
+};
+
+pub struct Store {
+    pub db: Database,
+    pub active: Arc<ArcSwap<Snapshot>>,
+}
+
+impl Store {
+    pub async fn open(db: Database) -> Result<Self> {
+        let snapshot = db.run(|conn| restore(conn)).await?;
+        Ok(Self {
+            db,
+            active: Arc::new(ArcSwap::from_pointee(snapshot)),
+        })
+    }
+
+    pub async fn import(
+        &self,
+        message: String,
+        expected: usize,
+        files: Vec<String>,
+    ) -> Result<bool> {
+        ensure!(!message.trim().is_empty(), "empty message ID");
+        let active = self.active.clone();
+        // Database::run serializes imports through publication, even on task cancellation.
+        self.db
+            .run(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let previous = active.load();
+                ensure!(
+                    active_id(&tx)? == previous.version,
+                    "storage changed externally, restart required"
+                );
+                if tx
+                    .prepare("SELECT 1 FROM receipts WHERE message_id=?")?
+                    .exists([&message])?
+                {
+                    return Ok(false);
+                }
+                let rows = lesson::read(&files, expected)?;
+                if rows == previous.lessons {
+                    tx.execute(
+                        "INSERT INTO receipts VALUES (?,?)",
+                        params![message, previous.version],
+                    )?;
+                    tx.commit()?;
+                    return Ok(false);
+                }
+                let id = save(&tx, &rows)?;
+                if previous.version != 0 {
+                    let mut insert = tx.prepare("INSERT INTO schedule_changes VALUES (?,?,?,?)")?;
+                    for Key(kind, name, week) in schedule::changes(&previous.lessons, &rows) {
+                        insert.execute(params![id, kind.label(), name, week])?;
+                    }
+                }
+                let snapshot = Snapshot::build(id, rows, schedule::today());
+                tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
+                tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
+                tx.commit()?;
+                active.store(Arc::new(snapshot));
+                Ok(true)
+            })
+            .await
+    }
+}
+
+fn save(conn: &Connection, rows: &[Lesson]) -> Result<i64> {
+    conn.execute("INSERT INTO versions(row_count) VALUES (?)", [rows.len()])?;
+    let id = conn.last_insert_rowid();
+    let mut insert = conn.prepare("INSERT INTO lessons VALUES (?,?,?,?,?,?,?,?,?,?,?)")?;
+    for (i, r) in rows.iter().enumerate() {
+        insert.execute(params![
+            id, i, r.day, r.slot, r.group, r.subgroup, r.teacher, r.kind, r.topic, r.subject,
+            r.room
+        ])?;
+    }
+    Ok(id)
+}
+
+fn active_id(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .query_row("SELECT version FROM active WHERE singleton=1", [], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn restore(conn: &Connection) -> Result<Snapshot> {
+    let id = active_id(conn)?;
+    if id == 0 {
+        return Ok(Snapshot::default());
+    }
+    let expected: usize =
+        conn.query_row("SELECT row_count FROM versions WHERE id=?", [id], |row| {
+            row.get(0)
+        })?;
+    let mut select = conn.prepare(
+        "SELECT day,slot,group_id,subgroup,teacher,kind,topic,subject,room
+        FROM lessons WHERE version=? ORDER BY ordinal",
+    )?;
+    let rows = select
+        .query_map([id], |r| {
+            Ok(Lesson {
+                day: r.get(0)?,
+                slot: r.get(1)?,
+                group: r.get(2)?,
+                subgroup: r.get(3)?,
+                teacher: r.get(4)?,
+                kind: r.get(5)?,
+                topic: r.get(6)?,
+                subject: r.get(7)?,
+                room: r.get(8)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        rows.len() == expected && rows.is_sorted(),
+        "invalid active snapshot"
+    );
+    Ok(Snapshot::build(id, rows, schedule::today()))
+}

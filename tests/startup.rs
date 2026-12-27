@@ -58,3 +58,24 @@ fn storage_failure_is_logged_and_returns_failure() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("Storage check failed"));
 }
+
+#[test]
+fn import_then_query_from_another_process() {
+    let dir = tempdir().unwrap();
+    let (csv, _, _) = encoding_rs::WINDOWS_1251.encode(include_str!("../integration/lessons.csv"));
+    std::fs::write(dir.path().join("input.csv"), csv).unwrap();
+    let imported = bot()
+        .current_dir(dir.path())
+        .args(["import", "test-id", "6", "input.csv"])
+        .output()
+        .unwrap();
+    assert!(imported.status.success(), "{:?}", imported.stderr);
+    let result = bot()
+        .current_dir(dir.path())
+        .args(["week", "group", "А101", "next", "2024-02-07", "--no-time"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("3. (ГК) Алгебра"));
+}
