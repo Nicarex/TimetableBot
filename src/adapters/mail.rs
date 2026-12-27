@@ -1,0 +1,348 @@
+use super::*;
+use lettre::{
+    Message, SmtpTransport, Transport,
+    message::{Attachment, MultiPart, SinglePart, header::ContentType},
+    transport::smtp::authentication::Credentials,
+};
+use mail_parser::{MessageParser, MimeHeaders};
+use std::sync::LazyLock;
+use tokio::task::spawn_blocking;
+
+#[derive(Clone)]
+pub(super) struct Account {
+    imap: String,
+    user: String,
+    password: String,
+    sender: String,
+    smtp: SmtpTransport,
+}
+
+impl Account {
+    pub(super) fn load() -> Result<Self> {
+        let user = setting("MAIL_USERNAME")?;
+        let password = setting("MAIL_PASSWORD")?;
+        let smtp = SmtpTransport::relay(&setting("SMTP_HOST")?)?
+            .credentials(Credentials::new(user.clone(), password.clone()))
+            .timeout(Some(Duration::from_secs(20)))
+            .build();
+        Ok(Self {
+            imap: setting("IMAP_HOST")?,
+            user,
+            password,
+            sender: setting("CSV_SENDER")?,
+            smtp,
+        })
+    }
+    pub(super) async fn send(&self, to: &str, subject: &str, reply: Reply) -> Outcome {
+        let account = self.clone();
+        let to = to.to_owned();
+        let subject = subject.to_owned();
+        spawn_blocking(move || -> Result<Outcome> {
+            let message = Message::builder()
+                .from(account.user.parse()?)
+                .to(to.parse()?)
+                .subject(subject);
+            let text = reply.parts.join("\n");
+            let body = if reply.html {
+                SinglePart::html(text)
+            } else {
+                SinglePart::plain(text)
+            };
+            let msg = if reply.files.is_empty() {
+                message.singlepart(body)?
+            } else {
+                let mut mixed = MultiPart::mixed().singlepart(body);
+                for file in reply.files {
+                    let kind = if file.extension().is_some_and(|s| s == "ics") {
+                        "text/calendar"
+                    } else {
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    };
+                    mixed = mixed.singlepart(
+                        Attachment::new(file.file_name().unwrap().to_string_lossy().into_owned())
+                            .body(std::fs::read(file)?, ContentType::parse(kind)?),
+                    );
+                }
+                message.multipart(mixed)?
+            };
+            Ok(match account.smtp.send(&msg) {
+                Ok(_) => Outcome::Delivered,
+                Err(e) if e.is_permanent() => Outcome::Rejected,
+                Err(_) => Outcome::Retry,
+            })
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Outcome::Retry)
+    }
+}
+
+fn actions(label: &str, body: &str) -> Vec<Action> {
+    use Action::*;
+    use Command::*;
+    static QUOTE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?im)^\s*(?:>|on .+ wrote:|.*\d{4}.+написал|--+\s*(?:original message|forwarded message|пересланное сообщение|исходное сообщение)|__+\s*$)").unwrap()
+    });
+    let text = QUOTE.split(body).next().unwrap_or_default().trim();
+    let lower = text.to_lowercase();
+    let has = |word: &str| lower.contains(word);
+    let mut result = vec![];
+    if label == "Settings" {
+        if has("текущие") {
+            return vec![User(Settings)];
+        }
+        result.push(User(Subscribe(text.replace(['\n', '\r'], ""))));
+        if has("включить уведомления") {
+            result.push(User(Notifications(true)))
+        } else if has("выключить уведомления") {
+            result.push(User(Notifications(false)))
+        }
+        if has("включить отображение времени занятий") {
+            result.push(User(LessonTime(true)))
+        } else if has("выключить отображение времени занятий") {
+            result.push(User(LessonTime(false)))
+        }
+        if has("календарь") {
+            result.push(File(Report::Calendar))
+        }
+        if has("сбросить параметры отправки") {
+            result.push(User(Clear))
+        }
+    } else if has("нагрузк") && (has("excel") || has("файл")) {
+        result.push(File(Report::Excel((!has("все месяц")).then(today))))
+    } else {
+        if has("текущ") {
+            result.push(User(Week(today(), false)))
+        }
+        if has("следующ") {
+            result.push(User(Week(today(), true)))
+        }
+        if result.is_empty() {
+            result.push(Text(
+                "Не удалось распознать ваш запрос\nВозможно вы сделали орфографическую ошибку"
+                    .into(),
+            ))
+        }
+    }
+    result
+}
+
+fn body(message: &mail_parser::Message<'_>) -> String {
+    static HTML: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)<(?:blockquote|hr\b|div\s+(?:class=["']gmail_quote|id=["'](?:appendonsend|divRplyFwdMsg)))"#).unwrap()
+    });
+    if let Some(part) = message.text_part(0)
+        && part.is_text_html()
+    {
+        let html = part.text_contents().unwrap_or_default();
+        return mail_parser::decoders::html::html_to_text(
+            HTML.split(html).next().unwrap_or_default(),
+        );
+    }
+    message.body_text(0).unwrap_or_default().into_owned()
+}
+
+async fn import(store: &Store, msg: &mail_parser::Message<'_>, sender: &str) -> Result<()> {
+    ensure!(
+        address(msg)?.eq_ignore_ascii_case(sender),
+        "unexpected CSV sender"
+    );
+    let rows = msg
+        .header("X-Timetable-Rows")
+        .and_then(|v| v.as_text())
+        .context("missing control count")?
+        .trim()
+        .parse()?;
+    let id = msg.message_id().context("missing Message-ID")?;
+    let dir = tempfile::tempdir()?;
+    let mut files = vec![];
+    for (n, part) in msg.attachments().enumerate() {
+        ensure!(
+            part.attachment_name()
+                .is_some_and(|s| s.to_lowercase().ends_with(".csv")),
+            "unexpected attachment"
+        );
+        let path = dir.path().join(format!("{n}.csv"));
+        tokio::fs::write(&path, part.contents()).await?;
+        files.push(path.to_str().context("invalid temp path")?.to_owned());
+    }
+    store.import(id.into(), rows, files).await?;
+    Ok(())
+}
+
+fn address<'a>(msg: &'a mail_parser::Message<'_>) -> Result<&'a str> {
+    msg.from()
+        .and_then(|a| a.first())
+        .and_then(|a| a.address())
+        .context("missing sender")
+}
+
+impl Bot {
+    async fn process_mail(&self, label: &str, raw: &[u8]) -> Result<()> {
+        let msg = MessageParser::default()
+            .parse(raw)
+            .context("invalid MIME")?;
+        if label == "CSV files" {
+            return import(&self.store, &msg, &self.mail.sender).await;
+        }
+        let sender = address(&msg)?;
+        if sender.eq_ignore_ascii_case(&self.mail.user) || msg.header("Auto-Submitted").is_some() {
+            return Ok(());
+        }
+        let reply = self
+            .store
+            .respond(&self.root, "email", sender, actions(label, &body(&msg)))
+            .await?;
+        ensure!(
+            matches!(
+                self.mail
+                    .send(sender, msg.subject().unwrap_or_default(), reply)
+                    .await,
+                Outcome::Delivered
+            ),
+            "mail delivery failed"
+        );
+        Ok(())
+    }
+
+    pub(super) async fn mailbox(&self) -> Result<()> {
+        loop {
+            if self.poll_mail().await.is_err() {
+                tracing::warn!("Mail poll failed")
+            }
+            sleep(Duration::from_secs(60)).await
+        }
+    }
+
+    async fn poll_mail(&self) -> Result<()> {
+        let account = self.mail.clone();
+        let mut session = spawn_blocking(move || -> Result<_> {
+            let tls = native_tls::TlsConnector::new()?;
+            let stream = std::net::TcpStream::connect((account.imap.as_str(), 993))?;
+            stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+            let mut client = imap::Client::new(tls.connect(&account.imap, stream)?);
+            client.read_greeting()?;
+            let mut session = client
+                .login(account.user, account.password)
+                .map_err(|(e, _)| e)?;
+            session.select("INBOX")?;
+            Ok(session)
+        })
+        .await??;
+        for label in ["CSV files", "Settings", "Send"] {
+            let (s, ids) = spawn_blocking(move || -> Result<_> {
+                let mut ids: Vec<_> = session
+                    .uid_search(format!("UNSEEN X-GM-LABELS \"{label}\""))?
+                    .into_iter()
+                    .collect();
+                ids.sort_unstable();
+                Ok((session, ids))
+            })
+            .await??;
+            session = s;
+            for uid in ids {
+                let (s, raw) = spawn_blocking(move || -> Result<_> {
+                    let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
+                    let bytes = data
+                        .iter()
+                        .next()
+                        .and_then(|f| f.body())
+                        .context("missing message")?
+                        .to_vec();
+                    Ok((session, bytes))
+                })
+                .await??;
+                session = s;
+                if self.process_mail(label, &raw).await.is_err() {
+                    tracing::warn!(label, "Message left unread");
+                    // A later successful import must never be overwritten by a retry of an older version.
+                    if label == "CSV files" {
+                        break;
+                    }
+                    continue;
+                }
+                session = spawn_blocking(move || -> Result<_> {
+                    session.uid_store(uid.to_string(), r"+FLAGS.SILENT (\Seen)")?;
+                    Ok(session)
+                })
+                .await??;
+            }
+        }
+        spawn_blocking(move || session.logout()).await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mail_ignores_quoted_commands() {
+        for quoted in [
+            "> сбросить параметры отправки",
+            "On Wed wrote:\nсбросить параметры отправки",
+            "---- Original Message ----\nсбросить параметры отправки",
+        ] {
+            let text = format!("А101\nвыключить уведомления\n{quoted}");
+            assert!(matches!(
+                actions("Settings", &text).as_slice(),
+                [
+                    Action::User(Command::Subscribe(_)),
+                    Action::User(Command::Notifications(false))
+                ]
+            ));
+        }
+        let raw = "From: demo@example.org\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Текущая</p><blockquote>следующая</blockquote>";
+        let msg = MessageParser::default().parse(raw.as_bytes()).unwrap();
+        assert!(matches!(
+            actions("Send", &body(&msg)).as_slice(),
+            [Action::User(Command::Week(_, false))]
+        ));
+        assert_eq!(actions("Send", "текущая и следующая").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mime_count_sender_and_replay() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(crate::Database::open(dir.path().into()).await?).await?;
+        for (sender, count, ok) in [
+            ("other@example.org", 6, false),
+            ("demo@example.org", 5, false),
+            ("demo@example.org", 6, true),
+            ("demo@example.org", 6, true),
+        ] {
+            let mut raw=format!("Message-ID: <fixture@example.org>\r\nFrom: demo@example.org\r\nX-Timetable-Rows: {count}\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"../sample.csv\"\r\n\r\n").into_bytes();
+            raw.extend_from_slice(
+                &encoding_rs::WINDOWS_1251
+                    .encode(include_str!("../../integration/lessons.csv"))
+                    .0,
+            );
+            raw.extend_from_slice(b"\r\n--test--\r\n");
+            let msg = MessageParser::default().parse(&raw).unwrap();
+            let res = import(&store, &msg, sender).await;
+            assert_eq!(res.is_ok(), ok, "{res:?}");
+            assert_eq!(store.active.load().version, i64::from(ok));
+        }
+        store
+            .respond(
+                dir.path(),
+                "email",
+                "demo@example.org",
+                actions("Settings", "А101"),
+            )
+            .await?;
+        let r = store
+            .respond(
+                dir.path(),
+                "email",
+                "demo@example.org",
+                actions("Send", "текущая следующая"),
+            )
+            .await?;
+        assert!(r.html);
+        assert_eq!(r.parts.len(), 2);
+        Ok(())
+    }
+}

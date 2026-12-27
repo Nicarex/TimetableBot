@@ -142,3 +142,20 @@ fn simulate_queue_across_processes() {
     assert!(rest.contains("Physics") && !rest.contains("Изменения"));
     assert_eq!(run(&["queue", "status"]), "telegram done 2\n");
 }
+
+#[test]
+fn serve_requires_all_credentials_before_polling() {
+    let dir = tempdir().unwrap();
+    let result = bot()
+        .current_dir(dir.path())
+        .arg("serve")
+        .env("TELEGRAM_TOKEN", "synthetic-only")
+        .env_remove("VK_TOKEN")
+        .env("TIMETABLE_LOG_LEVEL", "trace")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(log.contains("missing VK_TOKEN"));
+    assert!(!log.contains("synthetic-only"));
+}

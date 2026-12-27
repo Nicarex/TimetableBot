@@ -1,3 +1,4 @@
+mod adapters;
 mod config;
 mod database;
 mod export;
@@ -23,7 +24,11 @@ use users::Command;
 async fn main() -> Result<ExitCode> {
     let config = Config::from_env()?;
     tracing_subscriber::fmt()
-        .with_max_level(config.log_level)
+        // HTTP and gateway traces may contain credentials or message bodies.
+        .with_env_filter(tracing_subscriber::EnvFilter::new(format!(
+            "timetablebot={}",
+            config.log_level
+        )))
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
@@ -41,6 +46,7 @@ async fn run(config: Config) -> Result<()> {
     let store = Store::open(db).await?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd == "serve" => adapters::serve(store, config.data_dir).await?,
         [] => info!(
             version = store.active.load().version,
             "Storage check passed"
@@ -146,7 +152,7 @@ async fn run(config: Config) -> Result<()> {
             println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(
-            "expected excel|ical group|teacher NAME, queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
+            "expected serve, excel|ical group|teacher NAME, queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
         ),
     }
     Ok(())
