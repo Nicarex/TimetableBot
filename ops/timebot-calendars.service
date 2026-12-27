@@ -1,9 +1,10 @@
 [Unit]
 Description=Publish changed TimetableBot calendars
-After=docker.service nomad.service
+After=nomad.service
 
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/nomad/timebot-rust
 UMask=0077
-ExecStart=/bin/bash ops/refresh.sh
+Environment=NOMAD_ADDR=https://localhost:4646 NOMAD_CACERT=/opt/nomad/data/nomad-ca.pem NOMAD_CLIENT_CERT=/opt/nomad/data/cli.pem NOMAD_CLIENT_KEY=/opt/nomad/data/cli-key.pem
+ExecStart=/opt/timebot/timetablebot ops refresh --publish

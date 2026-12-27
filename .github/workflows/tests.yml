@@ -7,33 +7,6 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [tests, integration]
-    steps:
-      - name: Checkout exact commit
-        run: |
-          git init -q
-          git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
-          git checkout --detach FETCH_HEAD
-
-      - name: Run isolated Python tests
-        env:
-          SUITE: ${{ matrix.suite }}
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app -e SUITE python:3.14 sh -ec '
-            python -m pip install -c requirements.lock -r requirements-test.txt
-            if [ "$SUITE" = integration ]; then
-              python -m pip install -c requirements.lock -r requirements.txt
-              python -m pip check
-            fi
-            python -m pytest -q "$SUITE"
-          '
-
   cargo:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -51,15 +24,6 @@ jobs:
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable test --locked --all-targets
 
-      - name: Compare exports and profiles without delivery
-        run: |
-          cargo +stable build --locked
-          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
-            python -m pip install -r requirements.lock
-            python -m pip check
-            python -m pytest -q integration/rust_exports.py integration/rust_shadow.py ops/test_operations.py ops/test_cutover.py
-          '
-
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -69,15 +33,6 @@ jobs:
           git init -q
           git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
-      - name: Check Python lock and audit with OSV
-        run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
-            python -m pip install uv==0.14.0 pip-audit==2.10.1
-            cp requirements.lock /tmp/expected
-            uv pip compile --python-version 3.14 requirements.txt requirements-test.txt -o requirements.lock
-            diff -u /tmp/expected requirements.lock
-            pip-audit -s osv --strict --no-deps --disable-pip -r requirements.lock
-          '
       - name: Audit Cargo.lock with RustSec
         run: |
           cargo install cargo-audit --version 0.23.0 --locked

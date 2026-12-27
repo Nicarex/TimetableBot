@@ -12,7 +12,7 @@ csv = "1"
 encoding_rs = "0.8"
 arc-swap = "1"
 anyhow = "1"
-rusqlite = { version = "0.44", features = ["bundled", "chrono"] }
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "backup"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "net", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -25,3 +25,8 @@ native-tls = "0.2"
 lettre = "0.11"
 mail-parser = "0.11"
 regex = "1"
+openssl = "0.10"
+percent-encoding = "2"
+
+[dev-dependencies]
+calamine = "0.35"

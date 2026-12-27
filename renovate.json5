@@ -2,12 +2,5 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "docker:pinDigests"],
   "automerge": false,
-  "lockFileMaintenance": { "enabled": true },
-  "pip_requirements": { "managerFilePatterns": ["/^requirements\\.lock$/"] },
-  "packageRules": [
-    {
-      "matchManagers": ["pip_requirements"],
-      "groupName": "Python compatibility tests"
-    }
-  ]
+  "lockFileMaintenance": { "enabled": true }
 }

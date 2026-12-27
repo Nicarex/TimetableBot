@@ -280,3 +280,11 @@ pub fn archive(path: &str, count: usize) -> Result<()> {
     );
     Ok(())
 }
+
+pub(crate) fn confirm_rollback(db: &Connection, path: &Path) -> Result<()> {
+    ensure!(
+        read(db, false)? == source(path)?,
+        "restored profiles differ"
+    );
+    Ok(())
+}

@@ -139,7 +139,7 @@ fn active_id(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-fn restore(conn: &Connection) -> Result<Snapshot> {
+pub(crate) fn restore(conn: &Connection) -> Result<Snapshot> {
     let id = active_id(conn)?;
     if id == 0 {
         return Ok(Snapshot::default());

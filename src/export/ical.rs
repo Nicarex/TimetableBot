@@ -3,7 +3,7 @@ use crate::schedule::{Kind, TIMES};
 use chrono::Utc;
 
 // Fold at 75 octets including the continuation space, never inside a UTF-8 character.
-fn line(out: &mut String, text: &str) {
+pub(crate) fn line(out: &mut String, text: &str) {
     let mut width = 0;
     for c in text.chars() {
         if width + c.len_utf8() > 75 {
@@ -26,7 +26,7 @@ fn property(out: &mut String, key: &str, value: &str) {
     line(out, &format!("{key}:{text}"));
 }
 
-pub(super) fn render(kind: Kind, name: &str, rows: &[&Lesson], version: i64) -> String {
+pub(crate) fn render(kind: Kind, name: &str, rows: &[&Lesson], version: i64) -> String {
     let mut out = String::new();
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     for field in [

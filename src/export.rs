@@ -1,5 +1,5 @@
 mod excel;
-mod ical;
+pub(crate) mod ical;
 
 use crate::{lesson::Lesson, schedule::Kind, store::Store};
 use anyhow::{Result, ensure};

@@ -1,12 +1,8 @@
-# Игнорировать директорию pycache
-__pycache__/
 downloads/
 log/
 timetable-dbs/
 timetable-files/
 .idea/
-.venv/
-venv/
 calendars/
 config.ini
 *.json
@@ -19,7 +15,6 @@ psevdocode
 *.db
 CLAUDE.md
 .claude/
-!requirements-test.txt
 
 !integration/lessons.csv
 !integration/expected.json

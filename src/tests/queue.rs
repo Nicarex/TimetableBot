@@ -272,3 +272,20 @@ async fn upgrade_v3_preserves_subscriptions_without_replaying_history() -> Resul
     assert_eq!(upgraded.store.db.status().await?, "telegram pending 2\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn announcement_preview_and_replay() -> Result<()> {
+    let f = setup(&["telegram", "vk_user", "discord"]).await?;
+    f.store
+        .db
+        .run(|db| {
+            use crate::queue::announce;
+            assert_eq!(announce(db, "all", "notice", "text", false)?, 2);
+            assert!(!db.prepare("SELECT 1 FROM deliveries")?.exists([])?);
+            assert_eq!(announce(db, "all", "notice", "text", true)?, 2);
+            assert_eq!(announce(db, "all", "notice", "text", true)?, 0);
+            assert_eq!(announce(db, "vk", "next", "text", true)?, 1);
+            Ok(())
+        })
+        .await
+}

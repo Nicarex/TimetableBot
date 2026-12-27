@@ -4,6 +4,7 @@ mod database;
 mod export;
 mod lesson;
 mod migration;
+mod ops;
 mod queue;
 mod schedule;
 mod store;
@@ -47,6 +48,7 @@ async fn main() -> Result<ExitCode> {
 async fn run(config: Config) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "ops" => return ops::run(rest).await,
         [cmd, path, count] if cmd == "compare-archive" => {
             return migration::archive(path, count.parse()?);
         }
@@ -70,6 +72,18 @@ async fn run(config: Config) -> Result<()> {
     let db = Database::open(config.data_dir.clone()).await?;
     let store = Store::open(db).await?;
     match args.as_slice() {
+        [cmd, platform, id, path, flags @ ..] if cmd == "announce" => {
+            ensure!(flags.is_empty() || matches!(flags,[flag] if flag=="--apply"));
+            let apply = !flags.is_empty();
+            let text = std::fs::read_to_string(path)?;
+            let platform = platform.clone();
+            let id = id.clone();
+            let count = store
+                .db
+                .run(move |db| queue::announce(db, &platform, &id, &text, apply))
+                .await?;
+            println!("recipients={count} applied={apply}");
+        }
         [cmd] if cmd == "serve" => adapters::serve(store, config.data_dir).await?,
         [] => info!(
             version = store.active.load().version,

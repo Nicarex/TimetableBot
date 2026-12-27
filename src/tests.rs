@@ -362,3 +362,5 @@ async fn source_order_breaks_ties_across_restarts() -> Result<()> {
     assert!(snapshot.workload(NAME, date()).contains("ГК - 1"));
     Ok(())
 }
+
+mod exports;

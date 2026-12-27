@@ -296,3 +296,36 @@ impl Database {
         .await
     }
 }
+
+// An announcement occupies an even part after any current schedule pairs.
+// A failed heading must never cancel an unrelated announcement.
+pub fn announce(
+    db: &mut Connection,
+    platform: &str,
+    id: &str,
+    text: &str,
+    apply: bool,
+) -> Result<usize> {
+    anyhow::ensure!(matches!(platform, "all" | "telegram" | "vk" | "email"));
+    anyhow::ensure!(!text.trim().is_empty() && !id.trim().is_empty());
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("SELECT version FROM active", [], |row| row.get(0))?;
+    let receipt = format!("announcement:{id}");
+    if tx.execute(
+        "INSERT OR IGNORE INTO receipts VALUES (?,?)",
+        params![receipt, version],
+    )? == 0
+    {
+        return Ok(0);
+    }
+    let count=tx.execute("INSERT INTO deliveries(version,user_id,part,channel,body)
+        SELECT ?1,u.id,COALESCE((SELECT (MAX(part)/2+1)*2 FROM deliveries WHERE version=?1 AND user_id=u.id),0),
+        CASE WHEN platform IN ('vk_user','vk_chat') THEN 'vk' ELSE platform END,
+        CASE WHEN platform='email' THEN ?2 ELSE ?3 END FROM users u WHERE notification=1
+        AND platform!='discord' AND (?4='all' OR platform=?4 OR (?4='vk' AND platform IN ('vk_user','vk_chat')))",
+        params![version,schedule::html(text),text,platform])?;
+    if apply {
+        tx.commit()?;
+    }
+    Ok(count)
+}
