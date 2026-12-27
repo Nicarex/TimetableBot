@@ -19,17 +19,21 @@ jobs:
       matrix:
         suite: [tests, integration]
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.14'
-          cache: pip
-          cache-dependency-path: requirements*.txt
-      - run: python -m pip install -r requirements-test.txt
-      - if: matrix.suite == 'integration'
+      - name: Checkout exact commit
         run: |
-          python -m pip install -r requirements.txt
-          python -m pip check
-      - run: python -m pytest -q ${{ matrix.suite }}
+          git init -q
+          git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Run isolated Python tests
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app -e SUITE python:3.14 sh -ec '
+            python -m pip install -r requirements-test.txt
+            if [ "$SUITE" = integration ]; then
+              python -m pip install -r requirements.txt
+              python -m pip check
+            fi
+            python -m pytest -q "$SUITE"
+          '
