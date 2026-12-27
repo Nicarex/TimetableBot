@@ -57,7 +57,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/app" -w /app python:3.14 sh -ec '
             python -m pip install -r requirements.lock
             python -m pip check
-            python -m pytest -q integration/rust_exports.py integration/rust_shadow.py
+            python -m pytest -q integration/rust_exports.py integration/rust_shadow.py ops/test_operations.py
           '
 
   audit:

@@ -1,4 +1,5 @@
 mod chat;
+mod health;
 mod mail;
 mod transport;
 
@@ -48,8 +49,10 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
         discord: setting("DISCORD_TOKEN")?,
         mail: mail::Account::load()?,
     });
+    let listener = health::bind(&bot.store).await?;
     // Transport errors may contain tokens or private message data.
     tokio::try_join!(
+        health::listen(&bot.store, listener),
         bot.telegram(),
         bot.vk(),
         bot.clone().discord(),
