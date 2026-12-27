@@ -222,3 +222,19 @@ systemctl enable --now timebot-links.socket до обновления бота.
 Сокет доступен UID 10001 в общем каталоге data. При недоступности
 службы бот просит повторить запрос позже. При возврате на Python
 используйте актуальный реестр с новыми URL.
+
+### Vector и Graylog
+
+Храните logs рядом с ops с правами 0700. Смонтируйте только этот каталог
+в Vector как /timebot-logs:ro. Для bot.stderr.* и /timebot-logs/calendar.jsonl
+используйте отдельный источник file с read_from = "beginning", исключив
+bot.stderr.* из общего источника. Подключите оба к remap. Для журналов Nomad
+извлекайте alloc_id из пути. Для calendar.jsonl этот шаг нужно пропустить.
+После назначения host и short_message добавьте [преобразование](timetablebot.vrl).
+Оно переносит в GELF только перечисленные поля. Значение changed передаётся строкой.
+Проверьте конфигурацию vector validate до замены задания и сохраните его
+предыдущую версию. GELF по UDP не подтверждает индексацию на сервере.
+
+Пример поиска в Graylog — `service:timetablebot AND event:message_received`.
+Фильтруйте по platform, user_id, chat_id или command. Текст хранится в
+message_text. Входящие сообщения содержат персональные данные.

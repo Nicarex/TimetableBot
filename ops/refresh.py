@@ -5,12 +5,25 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
+from datetime import datetime, timezone
 from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 API = "https://api.github.com/repos/Nicarex/timetablebot-files/git/"
 ROOT = Path("/opt/nomad/timebot-rust")
+
+
+def report(result, **fields):
+    entry = dict(timestamp=datetime.now(timezone.utc).isoformat(),
+                 level="ERROR" if result == "failed" else "INFO",
+                 event="calendar_update", message="Calendar publication", result=result, **fields)
+    try:
+        with (ROOT / "logs/calendar.jsonl").open("a", encoding="utf-8") as log:
+            print(json.dumps(entry), file=log)
+    except OSError:
+        print("Calendar telemetry unavailable", file=sys.stderr)
 
 
 def api(token, path, body=None, method=None):
@@ -111,10 +124,17 @@ def refresh(publish_changes):
         tmp = state.with_suffix(".tmp")
         tmp.write_text(str(version))
         tmp.replace(state)
+        report("processed", schedule_version=version, calendars=len(names))
     print(f"version={version} calendars={len(names)}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publish", action="store_true")
-    refresh(parser.parse_args().publish)
+    publish_changes = parser.parse_args().publish
+    try:
+        refresh(publish_changes)
+    except Exception:
+        if publish_changes:
+            report("failed")
+        raise

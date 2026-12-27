@@ -200,6 +200,29 @@ impl Database {
                 )?;
             }
             tx.commit()?;
+            if changed == 1 {
+                if state == "done" {
+                    tracing::info!(
+                        event = "notification",
+                        delivery_id = job.id,
+                        platform = job.platform,
+                        chat_id = job.recipient,
+                        attempt = job.attempt,
+                        result = state,
+                        "Notification sent"
+                    );
+                } else {
+                    tracing::warn!(
+                        event = "notification",
+                        delivery_id = job.id,
+                        platform = job.platform,
+                        chat_id = job.recipient,
+                        attempt = job.attempt,
+                        result = state,
+                        "Notification not delivered"
+                    );
+                }
+            }
             Ok(changed == 1)
         })
         .await

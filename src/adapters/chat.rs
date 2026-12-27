@@ -24,6 +24,9 @@ const AUTHOR: &str = "Автор бота:\nстудент 307 группы\nН�
 pub struct Chat<'a> {
     pub platform: &'static str,
     pub id: String,
+    pub request: logging::Request,
+    pub sender: Option<String>,
+    pub original: &'a str,
     pub text: &'a str,
     pub arg: Option<&'a str>,
 }
@@ -36,6 +39,9 @@ impl<'a> Chat<'a> {
         }
         Some(Self {
             platform: "telegram",
+            request: logging::Request::new(),
+            sender: m["from"]["id"].as_i64().map(|n| n.to_string()),
+            original: m["text"].as_str()?,
             id: m["chat"]["id"].as_i64()?.to_string(),
             text: m["text"].as_str()?,
             arg: m["from"]["username"].as_str(),
@@ -67,6 +73,9 @@ impl<'a> Chat<'a> {
         };
         Some(Self {
             platform,
+            request: logging::Request::new(),
+            sender: m["from_id"].as_i64().map(|n| n.to_string()),
+            original: m["text"].as_str()?,
             id: id.to_string(),
             text,
             arg: None,
@@ -79,6 +88,12 @@ impl<'a> Chat<'a> {
         let data = &d["data"];
         Some(Self {
             platform: "discord",
+            request: logging::Request::new(),
+            sender: d["member"]["user"]["id"]
+                .as_str()
+                .or_else(|| d["user"]["id"].as_str())
+                .map(String::from),
+            original: data["name"].as_str()?,
             id: d["channel_id"]
                 .as_str()
                 .or_else(|| d["channel"]["id"].as_str())?
@@ -185,6 +200,17 @@ impl<'a> Chat<'a> {
             _ if is_discord => Text("Неизвестный параметр".into()),
             _ => User(Subscribe(self.text.into())),
         };
+        let input = match (is_discord, self.arg) {
+            (true, Some(value)) => format!("{} {}", self.original, value),
+            _ => self.original.to_owned(),
+        };
+        self.request.received(
+            self.platform,
+            &self.id,
+            self.sender.as_deref(),
+            action.label(),
+            &input,
+        );
         let mut reply = store
             .respond(root, self.platform, &self.id, vec![action])
             .await?;

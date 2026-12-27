@@ -91,6 +91,14 @@ impl Store {
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
                 tx.commit()?;
                 active.store(Arc::new(snapshot));
+                // Reporting must not turn a committed import into a failed one.
+                if let Ok(mut query) = conn.prepare(
+                    "SELECT channel,count(*),count(DISTINCT user_id) FROM deliveries WHERE version=? GROUP BY channel"
+                ) && let Ok(rows) = query.query_map([id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))) {
+                    for (platform, messages, recipients) in rows.flatten() {
+                        tracing::info!(event="notifications_queued", schedule_version=id, platform, messages, recipients, "Notifications queued");
+                    }
+                }
                 Ok(true)
             })
             .await

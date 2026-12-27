@@ -179,7 +179,7 @@ def test_calendar_snapshot_retry_and_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(refresh, "ROOT", tmp_path)
     monkeypatch.setattr(refresh.os, "chown", lambda *args: None)
     monkeypatch.setattr(refresh.os, "umask", lambda *args: None)
-    for path in ("ops", "data", "source", "staging", "published"):
+    for path in ("ops", "data", "source", "staging", "published", "logs"):
         (tmp_path / path).mkdir()
     state = tmp_path / "ops/calendar-version"
     state.write_text("1")
@@ -226,7 +226,7 @@ def test_calendar_links_first_request_and_retry(tmp_path, monkeypatch):
     from ops import refresh
 
     monkeypatch.setattr(refresh, "ROOT", tmp_path)
-    for path in ("ops", "data", "source", "staging", "published"):
+    for path in ("ops", "data", "source", "staging", "published", "logs"):
         (tmp_path / path).mkdir()
     with sqlite3.connect(tmp_path / "source/calendars_list.db") as db:
         db.execute("CREATE TABLE calendars(group_id,teacher,calendar_url)")
@@ -265,5 +265,7 @@ def test_calendar_links_first_request_and_retry(tmp_path, monkeypatch):
     assert (tmp_path / "published/А101.ics").read_bytes() == b"ics"
     assert links.answer("telegram", "123") == lines
     assert calls == [["А101.ics"], ["А101.ics"]]
+    entry = json.loads((tmp_path / "logs/calendar.jsonl").read_text())
+    assert entry["result"] == "registered" and entry["calendars"] == 1
     with pytest.raises(ValueError):
         links.url("../escape")

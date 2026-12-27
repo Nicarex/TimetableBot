@@ -1,6 +1,7 @@
 mod calendar;
 mod chat;
 mod health;
+mod logging;
 mod mail;
 mod transport;
 
@@ -52,6 +53,11 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
         mail: mail::Account::load()?,
     });
     let listener = health::bind(&bot.store).await?;
+    tracing::info!(
+        event = "bot_started",
+        schedule_version = bot.store.active.load().version,
+        "Bot started"
+    );
     // Transport errors may contain tokens or private message data.
     tokio::try_join!(
         health::listen(&bot.store, listener),
@@ -176,10 +182,23 @@ impl Store {
                     )
                     .await;
                     if let Ok(Ok(messages)) = result {
+                        tracing::info!(
+                            event = "calendar_links",
+                            platform,
+                            chat_id = id,
+                            result = "ready",
+                            "Calendar links ready"
+                        );
                         reply.parts.extend(messages);
                         continue;
                     }
-                    tracing::warn!("Calendar publisher unavailable");
+                    tracing::warn!(
+                        event = "calendar_links",
+                        platform,
+                        chat_id = id,
+                        result = "failed",
+                        "Calendar publisher unavailable"
+                    );
                     "Что-то пошло не так при обработке календарей, попробуйте позже".into()
                 }
                 Action::File(report) => {

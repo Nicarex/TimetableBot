@@ -25,6 +25,9 @@ use users::Command;
 async fn main() -> Result<ExitCode> {
     let config = Config::from_env()?;
     tracing_subscriber::fmt()
+        .json()
+        .flatten_event(true)
+        .with_target(false)
         // HTTP and gateway traces may contain credentials or message bodies.
         .with_env_filter(tracing_subscriber::EnvFilter::new(format!(
             "timetablebot={}",

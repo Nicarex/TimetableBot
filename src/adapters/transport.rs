@@ -208,13 +208,32 @@ impl Bot {
     }
 
     async fn answer(&self, chat: Chat<'_>, hook: Option<String>) -> Result<()> {
+        let result = self.send_reply(&chat, hook).await;
+        chat.request.finish(
+            chat.platform,
+            &chat.id,
+            chat.sender.as_deref(),
+            result.is_ok(),
+        );
+        result
+    }
+
+    async fn send_reply(&self, chat: &Chat<'_>, hook: Option<String>) -> Result<()> {
         let peer = hook.unwrap_or(peer_id(chat.platform, &chat.id)?);
         let reply = chat
             .reply(&self.store, &self.root)
             .await
-            .unwrap_or_else(|_| Reply {
-                parts: vec!["Не удалось выполнить запрос".into()],
-                ..Default::default()
+            .unwrap_or_else(|_| {
+                tracing::warn!(
+                    event = "command_failed",
+                    request_id = chat.request.id,
+                    platform = chat.platform,
+                    "Command failed"
+                );
+                Reply {
+                    parts: vec!["Не удалось выполнить запрос".into()],
+                    ..Default::default()
+                }
             });
         let count = reply.parts.len();
         for (i, (text, file)) in reply
@@ -229,9 +248,25 @@ impl Bot {
                 match self.send(chat.platform, &peer, text, file, menu).await {
                     Outcome::Delivered => break,
                     Outcome::Limited(s) if attempt < 2 => {
+                        tracing::warn!(
+                            event = "reply_retry",
+                            request_id = chat.request.id,
+                            platform = chat.platform,
+                            attempt = attempt + 1,
+                            "Rate limited"
+                        );
                         sleep(Duration::from_secs(s.into())).await
                     }
-                    Outcome::Retry if attempt < 2 => sleep(Duration::from_secs(2)).await,
+                    Outcome::Retry if attempt < 2 => {
+                        tracing::warn!(
+                            event = "reply_retry",
+                            request_id = chat.request.id,
+                            platform = chat.platform,
+                            attempt = attempt + 1,
+                            "Retrying reply"
+                        );
+                        sleep(Duration::from_secs(2)).await
+                    }
                     _ => anyhow::bail!("delivery failed"),
                 }
             }

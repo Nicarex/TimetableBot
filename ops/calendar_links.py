@@ -87,6 +87,7 @@ def register(db, registry, targets):
                 registry.execute("INSERT INTO calendars(group_id,teacher,calendar_url) VALUES(?,?,?)",
                                  (name if kind == "group" else None,
                                   name if kind == "teacher" else None, url(name)))
+        refresh.report("registered", schedule_version=version, calendars=len(missing))
         return lookup(registry)
 
 
@@ -120,4 +121,5 @@ if __name__ == "__main__":
         platform, user = json.loads(sys.stdin.buffer.read(4096))
         print(json.dumps(answer(platform, user)))
     except Exception as exc:
+        refresh.report("failed")
         sys.exit("Calendar request failed: " + type(exc).__name__)

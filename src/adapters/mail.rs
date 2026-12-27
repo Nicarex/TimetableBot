@@ -99,13 +99,17 @@ impl Account {
     }
 }
 
-fn actions(label: &str, body: &str) -> Vec<Action> {
-    use Action::*;
-    use Command::*;
+fn unquoted(body: &str) -> &str {
     static QUOTE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?im)^\s*(?:>|on .+ wrote:|.*\d{4}.+написал|--+\s*(?:original message|forwarded message|пересланное сообщение|исходное сообщение)|__+\s*$)").unwrap()
     });
-    let text = QUOTE.split(body).next().unwrap_or_default().trim();
+    QUOTE.split(body).next().unwrap_or_default().trim()
+}
+
+fn actions(label: &str, body: &str) -> Vec<Action> {
+    use Action::*;
+    use Command::*;
+    let text = unquoted(body);
     let lower = text.to_lowercase();
     let has = |word: &str| lower.contains(word);
     let mut result = vec![];
@@ -203,7 +207,18 @@ async fn import(store: &Store, msg: &mail_parser::Message<'_>, policy: &CsvPolic
         tokio::fs::write(&path, part.contents()).await?;
         files.push(path.to_str().context("invalid temp path")?.to_owned());
     }
-    store.import_on(id.into(), rows, files, today()).await?;
+    let attachments = files.len();
+    let changed = store.import_on(id.into(), rows, files, today()).await?;
+    let snapshot = store.active.load();
+    tracing::info!(
+        event = "schedule_import",
+        platform = "email",
+        changed,
+        attachments,
+        schedule_version = snapshot.version,
+        rows = snapshot.lessons.len(),
+        "Schedule processed"
+    );
     Ok(())
 }
 
@@ -220,26 +235,49 @@ impl Bot {
             .parse(raw)
             .context("invalid MIME")?;
         if label == "CSV files" {
-            return import(&self.store, &msg, &self.mail.policy).await;
+            let result = import(&self.store, &msg, &self.mail.policy).await;
+            if result.is_err() {
+                tracing::warn!(
+                    event = "schedule_import",
+                    platform = "email",
+                    result = "failed",
+                    "Schedule import failed"
+                );
+            }
+            return result;
         }
         let sender = address(&msg)?;
         if sender.eq_ignore_ascii_case(&self.mail.user) || msg.header("Auto-Submitted").is_some() {
             return Ok(());
         }
-        let reply = self
-            .store
-            .respond(&self.root, "email", sender, actions(label, &body(&msg)))
-            .await?;
-        ensure!(
-            matches!(
-                self.mail
-                    .send(sender, msg.subject().unwrap_or_default(), reply)
-                    .await,
-                Outcome::Delivered
-            ),
-            "mail delivery failed"
-        );
-        Ok(())
+        let input = body(&msg);
+        let actions = actions(label, &input);
+        let request = logging::Request::new();
+        let commands = actions
+            .iter()
+            .map(Action::label)
+            .collect::<Vec<_>>()
+            .join(",");
+        request.received("email", sender, Some(sender), &commands, unquoted(&input));
+        let result: Result<()> = async {
+            let reply = self
+                .store
+                .respond(&self.root, "email", sender, actions)
+                .await?;
+            ensure!(
+                matches!(
+                    self.mail
+                        .send(sender, msg.subject().unwrap_or_default(), reply)
+                        .await,
+                    Outcome::Delivered
+                ),
+                "mail delivery failed"
+            );
+            Ok(())
+        }
+        .await;
+        request.finish("email", sender, Some(sender), result.is_ok());
+        result
     }
 
     pub(super) async fn mailbox(&self) -> Result<()> {
