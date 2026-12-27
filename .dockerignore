@@ -50,3 +50,8 @@ Dockerfile.old
 *.md
 **/integration
 requirements-test.txt
+
+target
+rust-data
+*.db-wal
+*.db-shm

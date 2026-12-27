@@ -37,3 +37,20 @@ jobs:
             fi
             python -m pytest -q "$SUITE"
           '
+
+  cargo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact commit
+        run: |
+          git init -q
+          git fetch --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - name: Check Rust formatting, lints and tests
+        run: |
+          rustup component add --toolchain stable rustfmt clippy
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked --all-targets
