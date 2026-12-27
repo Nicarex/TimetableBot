@@ -47,8 +47,12 @@ jobs:
           tag="sha-$GITHUB_SHA"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker tag timetablebot:check "$image:$tag"
-          docker push "$image:$tag"
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$tag")
-          [[ "$ref" == "$image"@sha256:* ]]
+          # A local build may have several RepoDigests. Use the registry's
+          # response for this tag, and confirm the digest is retrievable.
+          docker push "$image:$tag" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk -v tag="$tag:" '$1 == tag && $2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$image@$digest"
+          docker buildx imagetools inspect "$ref" >/dev/null
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "TimetableBot ${GITHUB_SHA:0:12}" --notes "$ref"
