@@ -1,0 +1,12 @@
+[Unit]
+Description=TimetableBot calendar requests
+
+[Socket]
+ListenStream=/opt/nomad/timebot-rust/data/calendar.sock
+ExecStartPost=/usr/bin/chown -h 10001:10001 /opt/nomad/timebot-rust/data/calendar.sock
+SocketMode=0600
+Accept=yes
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

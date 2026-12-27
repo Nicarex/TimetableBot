@@ -53,8 +53,11 @@ def publish(token, previous, new, names, version):
         text = (new / name).read_bytes().decode("utf-8")
         if remote.get(path) == file_id(text.encode()):
             continue
-        before = (previous / name).read_bytes()
-        if remote.get(path) not in (file_id(before), file_id(before.replace(b"\r\n", b"\n"))):
+        allowed = {None}
+        if previous is not None:
+            before = (previous / name).read_bytes()
+            allowed = {file_id(before), file_id(before.replace(b"\r\n", b"\n"))}
+        if remote.get(path) not in allowed:
             raise RuntimeError("published calendar changed externally")
         batch.append(dict(path=path, type="blob", mode="100644", content=text))
         size += len(text.encode())
@@ -67,6 +70,12 @@ def publish(token, previous, new, names, version):
         commit = api(token, "commits", dict(message=f"Update calendars for timetable {version}",
                      tree=base, parents=[head]))
         api(token, "refs/heads/main", dict(sha=commit["sha"], force=False), "PATCH")
+
+
+def token():
+    creds = subprocess.check_output(["nomad", "var", "get", "-out=json", "nomad/jobs/timebot"],
+                                    stderr=subprocess.DEVNULL)
+    return json.loads(creds)["Items"]["github_token"]
 
 
 def refresh(publish_changes):
@@ -90,10 +99,8 @@ def refresh(publish_changes):
         if not destination.exists():
             subprocess.run(["bash", ROOT / "ops/render.sh", str(version)], check=True, timeout=900)
         if publish_changes:
-            creds = subprocess.check_output(["nomad","var","get","-out=json","nomad/jobs/timebot"],
-                                             stderr=subprocess.DEVNULL)
             old = ROOT / "published"
-            publish(json.loads(creds)["Items"]["github_token"], old, destination, names, version)
+            publish(token(), old, destination, names, version)
             for name in names:
                 tmp = old / ".next"
                 tmp.write_bytes((destination / name).read_bytes())

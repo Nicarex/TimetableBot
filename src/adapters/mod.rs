@@ -1,3 +1,4 @@
+mod calendar;
 mod chat;
 mod health;
 mod mail;
@@ -127,6 +128,7 @@ pub(crate) struct Reply {
 
 enum Action {
     User(Command),
+    CalendarLinks,
     File(Report),
     Text(String),
 }
@@ -167,6 +169,19 @@ impl Store {
         for action in actions {
             let text = match action {
                 Action::Text(s) => s,
+                Action::CalendarLinks => {
+                    let result = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        calendar::links(root, platform, id),
+                    )
+                    .await;
+                    if let Ok(Ok(messages)) = result {
+                        reply.parts.extend(messages);
+                        continue;
+                    }
+                    tracing::warn!("Calendar publisher unavailable");
+                    "Что-то пошло не так при обработке календарей, попробуйте позже".into()
+                }
                 Action::File(report) => {
                     let selection = Selection::Subscriptions(platform.into(), id.into());
                     match self.export(root.into(), selection, report).await {
@@ -175,11 +190,7 @@ impl Store {
                             if platform != "email" {
                                 continue;
                             }
-                            match report {
-                                Report::Calendar => "Календарь во вложении",
-                                _ => "Файл(ы) нагрузки во вложении",
-                            }
-                            .into()
+                            "Файл(ы) нагрузки во вложении".into()
                         }
                         Err(e) => {
                             let msg = e.to_string();
@@ -258,6 +269,19 @@ mod tests {
         let (dir, store) = fixture().await?;
         let mut event =
             json!({"message":{"chat":{"id":-13},"from":{"id":3},"text":"А101 Петров П.П."}});
+        let listener = tokio::net::UnixListener::bind(dir.path().join("calendar.sock"))?;
+        let publisher = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            client.read_to_string(&mut request).await.unwrap();
+            assert_eq!(request, r#"["telegram","-13"]"#);
+            let line = "Группа А101: https://raw.githubusercontent.com/Nicarex/timetablebot-files/main/calendars/%D0%90101.ics";
+            client
+                .write_all(&serde_json::to_vec(&vec![line; 50]).unwrap())
+                .await
+                .unwrap();
+        });
         for command in [
             "А101 Петров П.П.",
             "/текущая",
@@ -277,14 +301,26 @@ mod tests {
                             .all(|s| s.starts_with("➡ ") && !s.contains("Cut\n"))
                     )
                 }
-                "Нагрузка все месяцы (Excel)" | "Да, я прочитал инструкцию" =>
-                {
+                "Да, я прочитал инструкцию" => {
+                    assert!(r.files.is_empty());
+                    assert!(r.parts.len() > 1);
+                    assert_eq!(
+                        r.parts
+                            .iter()
+                            .flat_map(|p| p.lines())
+                            .filter(|l| l.ends_with(".ics"))
+                            .count(),
+                        50
+                    );
+                }
+                "Нагрузка все месяцы (Excel)" => {
                     assert_eq!(r.files.len(), 2);
                     assert!(r.files.iter().all(|f| f.exists()))
                 }
                 _ => assert!(r.parts[0].contains("А101")),
             }
         }
+        publisher.await?;
         assert!(Chat::telegram(&json!({"message":{"chat":{"id":1},"photo":[]}})).is_none());
         Ok(())
     }

@@ -1,0 +1,11 @@
+[Unit]
+Description=TimetableBot calendar lookup
+
+[Service]
+WorkingDirectory=/opt/nomad/timebot-rust
+ExecStart=/bin/bash ops/refresh.sh links
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=65
+UMask=0077

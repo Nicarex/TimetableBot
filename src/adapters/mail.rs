@@ -125,7 +125,7 @@ fn actions(label: &str, body: &str) -> Vec<Action> {
             result.push(User(LessonTime(false)))
         }
         if has("календарь") {
-            result.push(File(Report::Calendar))
+            result.push(CalendarLinks)
         }
         if has("сбросить параметры отправки") {
             result.push(User(Clear))

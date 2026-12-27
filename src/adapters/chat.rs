@@ -166,7 +166,7 @@ impl<'a> Chat<'a> {
             "calendar"
             | "да, я прочитал инструкцию"
             | "да, я прочитал(а) инструкцию"
-            | "да, я знаю, что делаю" => File(Report::Calendar),
+            | "да, я знаю, что делаю" => CalendarLinks,
             "вернуться назад" => Text("Хорошо".into()),
             "help" | "инструкция" => Text(HELP.into()),
             "about" | "об авторе" => Text(AUTHOR.into()),

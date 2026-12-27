@@ -6,4 +6,7 @@ set +x; NOMAD_TOKEN=$(tr -d '\r\n' </root/nomad-token); export NOMAD_TOKEN; test
 r=/opt/nomad/timebot-rust
 cd "$r"
 [[ $(cat ops/state) == live ]] || exit 0
+if [[ ${1:-} == links ]]; then exec /usr/bin/python3 -I ops/calendar_links.py; fi
+exec 9>ops/calendar.lock
+flock 9
 exec /usr/bin/python3 -I ops/refresh.py --publish

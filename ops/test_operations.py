@@ -219,3 +219,51 @@ def test_calendar_snapshot_retry_and_checkpoint(tmp_path, monkeypatch):
     assert attempts == [(["A.ics"], 2)] * 2
     assert state.read_text() == "2"
     assert (tmp_path / "published/A.ics").read_bytes() == b"calendar"
+
+
+def test_calendar_links_first_request_and_retry(tmp_path, monkeypatch):
+    from ops import calendar_links as links
+    from ops import refresh
+
+    monkeypatch.setattr(refresh, "ROOT", tmp_path)
+    for path in ("ops", "data", "source", "staging", "published"):
+        (tmp_path / path).mkdir()
+    with sqlite3.connect(tmp_path / "source/calendars_list.db") as db:
+        db.execute("CREATE TABLE calendars(group_id,teacher,calendar_url)")
+        db.execute("INSERT INTO calendars VALUES(NULL,?,?)", ("Петров П.П.", links.url("Петров П.П.")))
+    with sqlite3.connect(tmp_path / "data/timetablebot.db") as db:
+        db.executescript("""
+            CREATE TABLE active(version);
+            INSERT INTO active VALUES (1);
+            CREATE TABLE users(id,platform,platform_id);
+            INSERT INTO users VALUES (1,'telegram','123');
+            CREATE TABLE subscriptions(user_id,entity,name);
+            INSERT INTO subscriptions VALUES (1,'group','А101'),(1,'teacher','Петров П.П.');
+        """)
+    assert links.answer("vk_user", "123")[0].startswith("Нет сохраненных")
+    calls = []
+
+    def render(db, missing, output):
+        assert missing == [("group", "А101")]
+        (output / "А101.ics").write_bytes(b"ics")
+
+    def publish(token, previous, new, names, version):
+        calls.append(names)
+        assert previous is None
+        if len(calls) == 1:
+            raise RuntimeError("offline")
+
+    monkeypatch.setattr(links, "render", render)
+    monkeypatch.setattr(refresh, "token", lambda: "offline")
+    monkeypatch.setattr(refresh, "publish", publish)
+    with pytest.raises(RuntimeError, match="offline"):
+        links.answer("telegram", "123")
+    lines = links.answer("telegram", "123")
+    assert lines[0].startswith("Преподаватель Петров П.П.: " + links.BASE)
+    assert "%20" in lines[0]
+    assert lines[1] == "Группа А101: " + links.BASE + "%D0%90101.ics"
+    assert (tmp_path / "published/А101.ics").read_bytes() == b"ics"
+    assert links.answer("telegram", "123") == lines
+    assert calls == [["А101.ics"], ["А101.ics"]]
+    with pytest.raises(ValueError):
+        links.url("../escape")

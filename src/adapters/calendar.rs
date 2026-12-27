@@ -1,0 +1,29 @@
+use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// The local publisher holds the registry and credentials outside the bot.
+pub(super) async fn links(root: &std::path::Path, platform: &str, id: &str) -> Result<Vec<String>> {
+    let mut socket = tokio::net::UnixStream::connect(root.join("calendar.sock")).await?;
+    let request = serde_json::to_vec(&(platform, id))?;
+    socket.write_all(&request).await?;
+    socket.shutdown().await?;
+    let mut response = Vec::new();
+    socket.take(1024 * 1024).read_to_end(&mut response).await?;
+    let lines: Vec<String> = serde_json::from_slice(&response)?;
+    ensure!(!lines.is_empty());
+    let mut messages = vec![String::new()];
+    for line in lines {
+        let max = limit(platform);
+        ensure!(line.encode_utf16().count() <= max);
+        let last = messages.last_mut().unwrap();
+        if last.encode_utf16().count() + 1 + line.encode_utf16().count() > max {
+            messages.push(line);
+        } else {
+            if !last.is_empty() {
+                last.push('\n');
+            }
+            last.push_str(&line);
+        }
+    }
+    Ok(messages)
+}
