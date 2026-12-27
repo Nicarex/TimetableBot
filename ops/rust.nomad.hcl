@@ -40,8 +40,9 @@ job "timebot-rust" {
       mode     = "fail"
     }
     task "bot" {
-      driver       = "docker"
-      kill_timeout = "30s"
+      driver         = "docker"
+      kill_timeout   = "30s"
+      shutdown_delay = "5s"
       config {
         image        = var.image
         args         = ["serve"]

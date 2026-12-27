@@ -52,15 +52,17 @@ nomad job plan -var "image=$IMAGE" ops/rust.nomad.hcl
 ## Внешний узел
 
 Установите ops/operations.py как /opt/timebot/operations.py на обеих машинах
-вне каталогов, доступных на запись боту. Нужен Python 3.14 со стандартным
-sqlite3. На клиенте Nomad выделите отдельную учётную запись с доступом на
+вне каталогов, доступных на запись боту. На внешнем узле используйте Python 3.14.
+Серверный агент также
+проверен с системным Python 3.9 и SQLite 3.34.1.
+На клиенте Nomad выделите отдельную учётную запись с доступом на
 чтение каталога данных, SQLite и её WAL/SHM, правом запуска nomad из PATH и
 правом чтения job и deployments. При ACL задайте NOMAD_ADDR и NOMAD_TOKEN
 через защищённый файл окружения в серверной обёртке. Не передавайте их по SSH.
 В authorized_keys ограничьте отдельный ключ внешнего узла
 
 ```text
-restrict,command="/usr/bin/python3 /opt/timebot/operations.py agent" ssh-ed25519 PUBLIC_KEY
+restrict,command="/usr/bin/python3 -I /opt/timebot/operations.py agent" ssh-ed25519 PUBLIC_KEY
 ```
 
 Агент принимает только status и snapshot. Проверьте ключ хоста независимо

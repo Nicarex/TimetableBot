@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -44,7 +45,7 @@ def test_backup_live_wal_and_restore(tmp_path, monkeypatch):
             ops.receive(backups)
     backup, = backups.glob("*.db")
     target = tmp_path / "restored"
-    ops.restore(backup, target)
+    subprocess.run([sys.executable, ops.__file__, "restore", backup, target], check=True)
     assert cli(target, *query) == expected
     assert "А101" in cli(target, "user", "telegram", "123", "settings").decode()
     with closing(ops.reader(target / ops.DB)) as db:

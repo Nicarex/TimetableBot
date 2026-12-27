@@ -137,20 +137,20 @@ def monitor(directory):
 
 if __name__ == "__main__":
     os.umask(0o077)
-    match sys.argv[1:]:
-        case ["agent"]:
-            match os.getenv("SSH_ORIGINAL_COMMAND"):
-                case "snapshot":
-                    snapshot(DATA / DB, sys.stdout.buffer)
-                case "status":
-                    status()
-                case _:
-                    sys.exit(2)
-        case ["backup", root]:
-            receive(Path(root))
-        case ["restore", source, target]:
-            restore(Path(source), Path(target))
-        case ["monitor", root]:
-            monitor(Path(root))
-        case _:
-            sys.exit("agent | backup DIR | restore FILE NEW_DIR | monitor DIR")
+    args = sys.argv[1:]
+    if args == ["agent"]:
+        command = os.getenv("SSH_ORIGINAL_COMMAND")
+        if command == "snapshot":
+            snapshot(DATA / DB, sys.stdout.buffer)
+        elif command == "status":
+            status()
+        else:
+            sys.exit(2)
+    elif len(args) == 2 and args[0] == "backup":
+        receive(Path(args[1]))
+    elif len(args) == 3 and args[0] == "restore":
+        restore(Path(args[1]), Path(args[2]))
+    elif len(args) == 2 and args[0] == "monitor":
+        monitor(Path(args[1]))
+    else:
+        sys.exit("agent | backup DIR | restore FILE NEW_DIR | monitor DIR")
