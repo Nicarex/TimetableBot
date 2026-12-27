@@ -4,12 +4,12 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from xml.etree import ElementTree
-from zipfile import ZipFile
 
 import pendulum
 import pytest
 from icalendar import Calendar
+
+from integration.export_checks import cells, events
 
 HERE = Path(__file__).resolve().parent
 TEACHER = "Петров П.П."
@@ -85,17 +85,7 @@ def test_workload(schedule):
 def test_excel(schedule):
     from excel import create_excel_with_workload
 
-    with ZipFile(create_excel_with_workload(teacher=TEACHER)) as book:
-        strings = [item.findtext("{*}t") for item in ElementTree.fromstring(book.read("xl/sharedStrings.xml"))]
-        sheet = ElementTree.fromstring(book.read("xl/worksheets/sheet1.xml"))
-        cells = {}
-        for cell in sheet.findall(".//{*}c"):
-            value = cell.findtext("{*}v")
-            if formula := cell.findtext("{*}f"):
-                cells[cell.attrib["r"]] = "=" + formula
-            elif value is not None:
-                cells[cell.attrib["r"]] = strings[int(value)] if cell.get("t") == "s" else float(value)
-        check("excel", cells)
+    check("excel", cells(create_excel_with_workload(teacher=TEACHER)))
 
 
 def test_calendar(schedule):
@@ -104,9 +94,4 @@ def test_calendar(schedule):
     assert create_calendar_file_with_timetable(teacher=TEACHER)
     calendar = Calendar.from_ical((Path("calendars") / f"{TEACHER}.ics").read_bytes())
     assert str(calendar["X-WR-TIMEZONE"]) == "Europe/Moscow"
-    check("calendar", sorted([
-        event.decoded("DTSTART").isoformat(),
-        event.decoded("DTEND").isoformat(),
-        str(event["SUMMARY"]),
-        str(event["DESCRIPTION"]),
-    ] for event in calendar.walk("VEVENT")))
+    check("calendar", events(calendar))

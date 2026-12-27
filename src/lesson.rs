@@ -129,3 +129,12 @@ fn parse(fields: [&str; 9]) -> Result<Lesson> {
         room: room.into(),
     })
 }
+
+impl Lesson {
+    pub fn hours(&self) -> u32 {
+        match self.kind.as_str() {
+            "ГК" | "Консультация" | "Проверка" => 1,
+            _ => 2,
+        }
+    }
+}

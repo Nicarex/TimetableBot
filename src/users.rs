@@ -59,17 +59,43 @@ impl Targets {
     }
 }
 
+fn validate_profile(platform: &str, id: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            platform,
+            "telegram" | "vk_chat" | "vk_user" | "email" | "discord"
+        ),
+        "unknown platform"
+    );
+    ensure!(!id.trim().is_empty(), "empty platform ID");
+    Ok(())
+}
+
+pub fn subscriptions(conn: &Connection, platform: &str, id: &str) -> Result<Vec<(Kind, String)>> {
+    validate_profile(platform, id)?;
+    let uid = conn
+        .query_row(
+            "SELECT id FROM users WHERE platform=? AND platform_id=?",
+            [platform, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(uid) = uid else {
+        return Ok(Vec::new());
+    };
+    let targets = Targets::load(conn, uid)?;
+    Ok(targets
+        .teachers
+        .into_iter()
+        .map(|name| (Kind::Teacher, name))
+        .chain(targets.groups.into_iter().map(|name| (Kind::Group, name)))
+        .collect())
+}
+
 impl Store {
     // None corresponds to an unrecognized search, leaving fallback text to the adapter.
     pub async fn user(&self, platform: &str, id: &str, command: Command) -> Result<Option<String>> {
-        ensure!(
-            matches!(
-                platform,
-                "telegram" | "vk_chat" | "vk_user" | "email" | "discord"
-            ),
-            "unknown platform"
-        );
-        ensure!(!id.trim().is_empty(), "empty platform ID");
+        validate_profile(platform, id)?;
         let platform = platform.to_owned();
         let id = id.to_owned();
         let active = self.active.clone();

@@ -146,7 +146,22 @@ fn header(key: &Key) -> String {
     format!("{title} {}", key.1)
 }
 
-const DAYS: [&str; 7] = [
+pub const MONTHS: [&str; 12] = [
+    "январь",
+    "февраль",
+    "март",
+    "апрель",
+    "май",
+    "июнь",
+    "июль",
+    "август",
+    "сентябрь",
+    "октябрь",
+    "ноябрь",
+    "декабрь",
+];
+
+pub const DAYS: [&str; 7] = [
     "ПОНЕДЕЛЬНИК",
     "ВТОРНИК",
     "СРЕДА",
@@ -155,7 +170,7 @@ const DAYS: [&str; 7] = [
     "СУББОТА",
     "ВОСКРЕСЕНЬЕ",
 ];
-const TIMES: [&str; 6] = [
+pub const TIMES: [&str; 6] = [
     "09:00-10:30",
     "10:45-12:15",
     "12:30-14:00",
@@ -210,20 +225,6 @@ fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> 
 
 impl Snapshot {
     pub fn workload(&self, teacher: &str, month: NaiveDate) -> String {
-        const MONTHS: [&str; 12] = [
-            "январь",
-            "февраль",
-            "март",
-            "апрель",
-            "май",
-            "июнь",
-            "июль",
-            "август",
-            "сентябрь",
-            "октябрь",
-            "ноябрь",
-            "декабрь",
-        ];
         let first = month.with_day(1).unwrap();
         let mut week = monday(first);
         let mut hours = 0;
@@ -238,10 +239,7 @@ impl Snapshot {
                         continue;
                     }
                     last = Some((row.day, row.slot));
-                    hours += match row.kind.as_str() {
-                        "ГК" | "Консультация" | "Проверка" => 1,
-                        _ => 2,
-                    };
+                    hours += row.hours();
                     if let Some((_, count)) = counts.iter_mut().find(|(kind, _)| *kind == row.kind)
                     {
                         *count += 1;

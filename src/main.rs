@@ -1,5 +1,6 @@
 mod config;
 mod database;
+mod export;
 mod lesson;
 mod queue;
 mod schedule;
@@ -12,6 +13,7 @@ use anyhow::{Result, bail, ensure};
 use chrono::{Datelike, NaiveDate};
 use config::Config;
 use database::Database;
+use export::{Report, Selection};
 use schedule::Kind;
 use store::Store;
 use tracing::{error, info};
@@ -35,7 +37,7 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run(config: Config) -> Result<()> {
-    let db = Database::open(config.data_dir).await?;
+    let db = Database::open(config.data_dir.clone()).await?;
     let store = Store::open(db).await?;
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -79,6 +81,26 @@ async fn run(config: Config) -> Result<()> {
                 "Import complete"
             );
         }
+        [cmd, entity, name, options @ ..] if matches!(cmd.as_str(), "excel" | "ical") => {
+            let selection = Selection::One(parse_kind(entity)?, name.clone());
+            let paths = store
+                .export(config.data_dir, selection, parse_report(cmd, options)?)
+                .await?;
+            for path in paths {
+                println!("{}", path.display());
+            }
+        }
+        [cmd, platform, id, action, options @ ..]
+            if cmd == "user" && matches!(action.as_str(), "excel" | "ical") =>
+        {
+            let selection = Selection::Subscriptions(platform.clone(), id.clone());
+            let paths = store
+                .export(config.data_dir, selection, parse_report(action, options)?)
+                .await?;
+            for path in paths {
+                println!("{}", path.display());
+            }
+        }
         [cmd, platform, id, action, options @ ..] if cmd == "user" => {
             let command = match (action.as_str(), options) {
                 ("subscribe", [request]) => Command::Subscribe(request.clone()),
@@ -113,11 +135,7 @@ async fn run(config: Config) -> Result<()> {
             }
         }
         [cmd, entity, name, period, options @ ..] if cmd == "week" => {
-            let kind = match entity.as_str() {
-                "group" => Kind::Group,
-                "teacher" => Kind::Teacher,
-                _ => bail!("expected group or teacher"),
-            };
+            let kind = parse_kind(entity)?;
             let (dates, time) = match options {
                 [dates @ .., flag] if flag == "--no-time" => (dates, false),
                 _ => (options, true),
@@ -128,10 +146,34 @@ async fn run(config: Config) -> Result<()> {
             println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(
-            "expected queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
+            "expected excel|ical group|teacher NAME, queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
         ),
     }
     Ok(())
+}
+
+fn parse_kind(entity: &str) -> Result<Kind> {
+    match entity {
+        "group" => Ok(Kind::Group),
+        "teacher" => Ok(Kind::Teacher),
+        _ => bail!("expected group or teacher"),
+    }
+}
+
+fn parse_report(format: &str, options: &[String]) -> Result<Report> {
+    match (format, options) {
+        ("ical", []) => Ok(Report::Calendar),
+        ("excel", [all]) if all == "all" => Ok(Report::Excel(None)),
+        ("excel", [period, dates @ ..]) => {
+            let (date, next) = period_date(period, dates)?;
+            Ok(Report::Excel(Some(if next {
+                date + chrono::Months::new(1)
+            } else {
+                date
+            })))
+        }
+        _ => bail!("expected ical or excel all|current|next [YYYY-MM-DD]"),
+    }
 }
 
 fn period_date(period: &str, dates: &[String]) -> Result<(NaiveDate, bool)> {

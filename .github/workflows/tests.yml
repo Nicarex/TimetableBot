@@ -54,3 +54,11 @@ jobs:
           cargo +stable fmt --all -- --check
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable test --locked --all-targets
+
+      - name: Compare Rust exports with Python fixtures
+        run: |
+          cargo +stable build --locked
+          python3 -m venv "$RUNNER_TEMP/export-tests"
+          source "$RUNNER_TEMP/export-tests/bin/activate"
+          python -m pip install -r requirements-test.txt "$(grep '^icalendar==' requirements.txt)"
+          python -m pytest -q integration/rust_exports.py

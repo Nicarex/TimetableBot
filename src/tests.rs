@@ -300,3 +300,23 @@ async fn benchmark_schedule() -> Result<()> {
 mod users;
 
 mod queue;
+
+#[tokio::test]
+async fn concurrent_reports_are_published_as_complete_files() -> Result<()> {
+    use crate::export::{Report, Selection};
+    let f = Fixture::new().await?;
+    let request = || {
+        f.store.export(
+            f.dir.path().into(),
+            Selection::One(Teacher, NAME.into()),
+            Report::Excel(None),
+        )
+    };
+    let (a, b, c) = tokio::try_join!(request(), request(), request())?;
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    let path = &a[0];
+    assert!(fs::read(path)?.starts_with(b"PK"));
+    assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 1);
+    Ok(())
+}
