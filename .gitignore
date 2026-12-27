@@ -19,3 +19,4 @@ psevdocode
 *.db
 CLAUDE.md
 .claude/
+!requirements-test.txt

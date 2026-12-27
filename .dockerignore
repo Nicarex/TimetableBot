@@ -48,3 +48,5 @@ Dockerfile.old
 **/.github
 **/.claude
 *.md
+**/integration
+requirements-test.txt
