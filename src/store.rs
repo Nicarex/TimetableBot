@@ -37,10 +37,11 @@ impl Store {
     pub(crate) async fn import_on(
         &self,
         message: String,
-        expected: usize,
+        expected: impl Into<Option<usize>>,
         files: Vec<String>,
         date: chrono::NaiveDate,
     ) -> Result<bool> {
+        let expected = expected.into();
         ensure!(!message.trim().is_empty(), "empty message ID");
         let active = self.active.clone();
         // Database::run serializes imports through publication, even on task cancellation.
@@ -58,7 +59,7 @@ impl Store {
                 {
                     return Ok(false);
                 }
-                let rows = lesson::read(&files, expected)?;
+                let (rows, order) = lesson::read(&files, expected)?;
                 if rows == previous.lessons {
                     tx.execute(
                         "INSERT INTO receipts VALUES (?,?)",
@@ -74,7 +75,17 @@ impl Store {
                         insert.execute(params![id, kind.label(), name, week])?;
                     }
                 }
-                let snapshot = Snapshot::build(id, rows, date);
+                // An additive table keeps schema 4 readable by earlier binaries.
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS active_order (
+                    version INTEGER PRIMARY KEY REFERENCES versions, positions TEXT NOT NULL);
+                    DELETE FROM active_order;",
+                )?;
+                tx.execute(
+                    "INSERT INTO active_order VALUES(?,?)",
+                    params![id, serde_json::to_string(&order)?],
+                )?;
+                let snapshot = Snapshot::build(id, rows, order, date);
                 crate::queue::enqueue(&tx, &previous, &snapshot, date)?;
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
@@ -152,5 +163,29 @@ fn restore(conn: &Connection) -> Result<Snapshot> {
         rows.len() == usize::try_from(expected)? && rows.is_sorted(),
         "invalid active snapshot"
     );
-    Ok(Snapshot::build(id, rows, schedule::today()))
+    let saved: Option<String> = if conn.table_exists(None, "active_order")? {
+        conn.query_row(
+            "SELECT positions FROM active_order WHERE version=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let order = if let Some(json) = saved {
+        let order: Vec<usize> = serde_json::from_str(&json)?;
+        let mut seen = vec![false; rows.len()];
+        ensure!(
+            order.len() == rows.len()
+                && order
+                    .iter()
+                    .all(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true)),
+            "invalid lesson order"
+        );
+        order
+    } else {
+        (0..rows.len()).collect()
+    };
+    Ok(Snapshot::build(id, rows, order, schedule::today()))
 }

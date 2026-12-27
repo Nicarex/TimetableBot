@@ -17,22 +17,25 @@ pub struct Lesson {
     pub room: String,
 }
 
-pub fn read(files: &[String], expected: usize) -> Result<Vec<Lesson>> {
-    ensure!(expected > 0 && !files.is_empty(), "empty export");
+pub fn read(files: &[String], expected: Option<usize>) -> Result<(Vec<Lesson>, Vec<usize>)> {
+    ensure!(expected != Some(0) && !files.is_empty(), "empty export");
     let mut rows = Vec::new();
     for file in files {
         let start = rows.len();
         append(Path::new(file), &mut rows).with_context(|| format!("invalid CSV: {file}"))?;
         ensure!(rows.len() > start, "empty CSV: {file}");
     }
-    ensure!(
-        rows.len() == expected,
-        "expected {expected} records, got {}",
-        rows.len()
-    );
-    // Canonical multiset: keep duplicate rows and ignore file/record ordering.
-    rows.sort_unstable();
-    Ok(rows)
+    if let Some(expected) = expected {
+        ensure!(
+            rows.len() == expected,
+            "expected {expected} records, got {}",
+            rows.len()
+        );
+    }
+    // Keep a canonical multiset for diffing and the Python tie-break order for rendering.
+    let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
+    indexed.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(indexed.into_iter().map(|(index, row)| (row, index)).unzip())
 }
 
 fn append(path: &Path, rows: &mut Vec<Lesson>) -> Result<()> {
@@ -102,7 +105,10 @@ fn parse(fields: [&str; 9]) -> Result<Lesson> {
         room,
     ] = fields;
     ensure!(
-        [group, kind, subject].iter().all(|v| !v.trim().is_empty()),
+        !group.trim().is_empty()
+            && !subject.trim().is_empty()
+            && (!kind.trim().is_empty()
+                || (kind.is_empty() && [teacher, topic, room].iter().all(|v| v.trim().is_empty()))),
         "missing lesson field"
     );
     let day = NaiveDate::parse_from_str(date, "%d-%m-%Y")?;

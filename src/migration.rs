@@ -237,3 +237,46 @@ pub async fn shadow(
     ensure!(mismatched == 0, "shadow mismatch");
     Ok(())
 }
+
+// Offline only. Compare one reference per non-empty entity/week and teacher/month.
+pub fn archive(path: &str, count: usize) -> Result<()> {
+    use crate::schedule::{Kind, Snapshot};
+    let (rows, order) = crate::lesson::read(&[path.into()], Some(count))?;
+    let snapshot = Snapshot::build(1, rows, order, crate::schedule::today());
+    let mut checked = [0usize; 3];
+    let mut differences = [0usize; 3];
+    for line in std::io::stdin().lock().lines() {
+        let (kind, name, date, with_time, without): (String, String, String, String, String) =
+            serde_json::from_str(&line?).context("invalid archive reference")?;
+        let date = date.parse::<NaiveDate>()?;
+        let mut compare = |i: usize, actual: &str, expected: &str| {
+            checked[i] += 1;
+            differences[i] += usize::from(actual != expected);
+        };
+        match kind.as_str() {
+            "group" | "teacher" => {
+                let entity = if kind == "group" {
+                    Kind::Group
+                } else {
+                    Kind::Teacher
+                };
+                let index = usize::from(entity == Kind::Teacher);
+                for (time, expected) in [(true, with_time), (false, without)] {
+                    compare(
+                        index,
+                        &snapshot.answer(entity, &name, date, false, time),
+                        &expected,
+                    );
+                }
+            }
+            "month" => compare(2, &snapshot.workload(&name, date), &with_time),
+            _ => anyhow::bail!("unknown reference kind"),
+        }
+    }
+    ensure!(checked[0] > 0, "missing group references");
+    println!(
+        "{}",
+        serde_json::json!({"checked":checked,"different":differences})
+    );
+    Ok(())
+}

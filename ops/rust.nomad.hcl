@@ -87,7 +87,7 @@ IMAP_HOST={{ .imap_server | toJSON }}
 SMTP_HOST={{ .smtp_server | toJSON }}
 MAIL_USERNAME={{ .mail_username | toJSON }}
 MAIL_PASSWORD={{ .mail_password | toJSON }}
-CSV_SENDER={{ .csv_sender | toJSON }}
+CSV_LABEL_FILE_COUNT={{ .csv_label_file_count | toJSON }}
 {{ end }}
 EOH
       }

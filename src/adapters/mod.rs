@@ -40,6 +40,7 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
         store,
         root,
         http: reqwest::Client::builder()
+            .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
             .timeout(Duration::from_secs(35))
             .redirect(reqwest::redirect::Policy::none())
             .build()?,

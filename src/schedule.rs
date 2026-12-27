@@ -66,6 +66,7 @@ pub fn changes(old: &[Lesson], new: &[Lesson]) -> BTreeSet<Key> {
 #[derive(Default)]
 struct Week {
     indices: Vec<usize>,
+    workload: Vec<usize>,
     answers: [OnceLock<Arc<str>>; 2],
 }
 
@@ -78,7 +79,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn build(version: i64, lessons: Vec<Lesson>, date: NaiveDate) -> Self {
+    pub fn build(version: i64, lessons: Vec<Lesson>, order: Vec<usize>, date: NaiveDate) -> Self {
         let mut result = Self {
             version,
             lessons,
@@ -89,6 +90,21 @@ impl Snapshot {
             for key in keys(row) {
                 result.weeks.entry(key).or_default().indices.push(i);
             }
+        }
+        for (key, week) in &mut result.weeks {
+            // Python orders the week by group and subgroup, but workload
+            // counts the first source row per teacher, date and lesson slot.
+            if key.0 == Kind::Teacher {
+                week.workload = week.indices.clone();
+                week.workload.sort_unstable_by_key(|&i| {
+                    let r = &result.lessons[i];
+                    (r.day, r.slot, order[i])
+                });
+            }
+            week.indices.sort_unstable_by_key(|&i| {
+                let r = &result.lessons[i];
+                (r.day, r.slot, &r.group, r.subgroup, order[i])
+            });
         }
         let start = monday(date);
         for (key, week) in &result.weeks {
@@ -179,6 +195,12 @@ pub const TIMES: [&str; 6] = [
     "18:05-19:35",
 ];
 
+// Python stringifies SQL NULL in group replies. Keep this legacy
+// representation out of the stored data and teacher lookup index.
+fn display(value: &str) -> &str {
+    if value.is_empty() { "None" } else { value }
+}
+
 fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> String {
     let mut out = header(key);
     let mut rows = rows.peekable();
@@ -202,7 +224,7 @@ fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> 
             if time {
                 write!(out, "{interval} ").unwrap();
             }
-            write!(out, "({}) ", first.kind).unwrap();
+            write!(out, "({}) ", display(&first.kind)).unwrap();
             if !first.topic.is_empty() {
                 write!(out, "{} ", first.topic).unwrap();
             }
@@ -214,7 +236,7 @@ fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> 
             while let Some(row) = current {
                 match key.0 {
                     Kind::Teacher => write!(out, " {} гр.", row.group).unwrap(),
-                    Kind::Group => write!(out, "{} {}", row.room, row.teacher).unwrap(),
+                    Kind::Group => write!(out, "{} {}", row.room, display(&row.teacher)).unwrap(),
                 }
                 current = rows.next_if(matches);
             }
@@ -233,7 +255,7 @@ impl Snapshot {
         // A shared lecture counts once even if several groups attend.
         while week <= first || week.month() == month.month() {
             if let Some(rows) = self.weeks.get(&Key(Kind::Teacher, teacher.into(), week)) {
-                for &index in &rows.indices {
+                for &index in &rows.workload {
                     let row = &self.lessons[index];
                     if row.day.month() != month.month() || last == Some((row.day, row.slot)) {
                         continue;

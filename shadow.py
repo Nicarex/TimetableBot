@@ -9,6 +9,7 @@ import sys
 import tempfile
 from contextlib import chdir, closing
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -60,6 +61,14 @@ def compare(args):
         files.append(copy)
     if not other.convert_to_sql("downloads"):
         raise ValueError("CSV import failed")
+
+    # Only the temporary database is indexed. Preserve insertion order for
+    # equal keys in the Python reference queries.
+    schedule = next(Path("timetable-dbs").glob("*.db"))
+    with closing(sqlite3.connect(schedule)) as db:
+        db.execute('CREATE INDEX by_group ON timetable("Group", Date, Les)')
+        db.execute('CREATE INDEX by_teacher ON timetable(Name, Date, Les)')
+    sql_db.workload = lru_cache(maxsize=2048)(sql_db.workload)
 
     command = [args.binary, "shadow", snapshot, args.date.isoformat(), str(args.rows), *files]
     with closing(sqlite3.connect(snapshot)) as users, subprocess.Popen(

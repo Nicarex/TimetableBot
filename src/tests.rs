@@ -320,3 +320,45 @@ async fn concurrent_reports_are_published_as_complete_files() -> Result<()> {
     assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn unnamed_group_events_are_preserved_without_fake_teachers() -> Result<()> {
+    let f = Fixture::new().await?;
+    let header = SOURCE.lines().next().unwrap();
+    let input = format!(
+        "{header}\nА101;5-02-2024;1;0;;;;Практика; \nА101;5-02-2024;2;0; ;Экз.; ;Анализ; зал\n"
+    );
+    f.import("events", 2, &input).await?;
+    let snapshot = f.store.active.load();
+    assert_eq!(snapshot.lessons.len(), 2);
+    assert!(snapshot.lessons.iter().all(|l| l.teacher.is_empty()));
+    let answer = snapshot.answer(Group, GROUP, date(), false, false);
+    assert!(answer.contains("Практика") && answer.contains("Анализ"));
+    let invalid = input.replace(";;;;", ";Иванов;;;");
+    assert!(f.import("invalid", 2, &invalid).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn source_order_breaks_ties_across_restarts() -> Result<()> {
+    let f = Fixture::new().await?;
+    let header = SOURCE.lines().next().unwrap();
+    let input = format!(
+        "{header}\nБ102;5-02-2024;1;0;Петров П.П.;ГК;;Б; зал\nА101;5-02-2024;1;0;Петров П.П.;ЛК;;А; зал\nА101;5-02-2024;1;0;Иванов;ПЗ;;В; зал\n"
+    );
+    f.import("parallel", 3, &input).await?;
+    let reopened = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    let snapshot = reopened.active.load();
+    assert!(
+        snapshot
+            .answer(Group, GROUP, date(), false, true)
+            .contains("Петров П.П. зал Иванов")
+    );
+    assert!(
+        snapshot
+            .answer(Teacher, NAME, date(), false, true)
+            .contains("А101 гр. Б102 гр.")
+    );
+    assert!(snapshot.workload(NAME, date()).contains("ГК - 1"));
+    Ok(())
+}

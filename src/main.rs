@@ -44,6 +44,9 @@ async fn main() -> Result<ExitCode> {
 async fn run(config: Config) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, path, count] if cmd == "compare-archive" => {
+            return migration::archive(path, count.parse()?);
+        }
         [cmd, path, options @ ..] if cmd == "migrate-users" => {
             ensure!(
                 options.is_empty() || matches!(options,[flag] if flag=="--apply"),
@@ -55,7 +58,7 @@ async fn run(config: Config) -> Result<()> {
             let (date, _) = period_date("current", std::slice::from_ref(date))?;
             return migration::shadow(path.into(), date, count.parse()?, files.to_vec()).await;
         }
-        [cmd, ..] if matches!(cmd.as_str(), "migrate-users" | "shadow") => {
+        [cmd, ..] if matches!(cmd.as_str(), "migrate-users" | "shadow" | "compare-archive") => {
             bail!("expected migrate-users SOURCE [--apply] or shadow SOURCE DATE ROWS FILE...")
         }
         _ => {}
@@ -104,6 +107,20 @@ async fn run(config: Config) -> Result<()> {
                 version = store.active.load().version,
                 "Import complete"
             );
+        }
+        [cmd] if cmd == "ical-batch" => {
+            let input: Vec<(String, String)> = serde_json::from_reader(std::io::stdin().lock())?;
+            let targets = input
+                .into_iter()
+                .map(|(kind, name)| {
+                    ensure!(!name.trim().is_empty(), "empty calendar name");
+                    Ok((parse_kind(&kind)?, name))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let paths = store
+                .export(config.data_dir, Selection::Batch(targets), Report::Calendar)
+                .await?;
+            println!("{}", serde_json::to_string(&paths)?);
         }
         [cmd, entity, name, options @ ..] if matches!(cmd.as_str(), "excel" | "ical") => {
             let selection = Selection::One(parse_kind(entity)?, name.clone());
@@ -170,7 +187,7 @@ async fn run(config: Config) -> Result<()> {
             println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(
-            "expected serve, excel|ical group|teacher NAME, queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
+            "expected serve, excel|ical group|teacher NAME, ical-batch, queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
         ),
     }
     Ok(())

@@ -86,8 +86,16 @@ pub(super) fn render(kind: Kind, name: &str, rows: &[&Lesson], version: i64) -> 
             );
         }
         line(&mut out, "TRANSP:OPAQUE");
-        let mut summary = format!("({}) ", first.kind);
-        let mut desc = format!("Тип занятия: {}\n", first.kind);
+        let mut summary = if first.kind.is_empty() {
+            String::new()
+        } else {
+            format!("({}) ", first.kind)
+        };
+        let mut desc = if first.kind.is_empty() {
+            String::new()
+        } else {
+            format!("Тип занятия: {}\n", first.kind)
+        };
         if !first.topic.is_empty() {
             summary.push_str(&format!("{} ", first.topic));
             desc.push_str(&format!("Тема: {}\n", first.topic));

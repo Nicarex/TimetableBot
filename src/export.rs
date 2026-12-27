@@ -18,6 +18,7 @@ pub enum Report {
 
 pub enum Selection {
     One(Kind, String),
+    Batch(Vec<(Kind, String)>),
     Subscriptions(String, String),
 }
 
@@ -31,6 +32,7 @@ impl Store {
         let permit = REPORTS.acquire().await?;
         let active = self.active.clone();
         let (snapshot, targets) = match selection {
+            Selection::Batch(targets) => (active.load_full(), targets),
             Selection::One(kind, name) => {
                 ensure!(!name.trim().is_empty(), "empty schedule name");
                 (active.load_full(), vec![(kind, name)])

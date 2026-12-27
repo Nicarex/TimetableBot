@@ -9,11 +9,17 @@ use std::sync::LazyLock;
 use tokio::task::spawn_blocking;
 
 #[derive(Clone)]
+enum CsvPolicy {
+    Sender(String),
+    GmailLabel(usize),
+}
+
+#[derive(Clone)]
 pub(super) struct Account {
     imap: String,
     user: String,
     password: String,
-    sender: String,
+    policy: CsvPolicy,
     smtp: SmtpTransport,
 }
 
@@ -25,11 +31,26 @@ impl Account {
             .credentials(Credentials::new(user.clone(), password.clone()))
             .timeout(Some(Duration::from_secs(20)))
             .build();
+        let imap = setting("IMAP_HOST")?;
+        let policy = match std::env::var("CSV_LABEL_FILE_COUNT") {
+            Ok(value) => {
+                let count = value.parse()?;
+                ensure!(
+                    count > 0
+                        && imap.eq_ignore_ascii_case("imap.gmail.com")
+                        && std::env::var_os("CSV_SENDER").is_none(),
+                    "invalid Gmail label configuration"
+                );
+                CsvPolicy::GmailLabel(count)
+            }
+            Err(std::env::VarError::NotPresent) => CsvPolicy::Sender(setting("CSV_SENDER")?),
+            Err(e) => return Err(e.into()),
+        };
         Ok(Self {
-            imap: setting("IMAP_HOST")?,
+            imap,
             user,
             password,
-            sender: setting("CSV_SENDER")?,
+            policy,
             smtp,
         })
     }
@@ -143,17 +164,32 @@ fn body(message: &mail_parser::Message<'_>) -> String {
     message.body_text(0).unwrap_or_default().into_owned()
 }
 
-async fn import(store: &Store, msg: &mail_parser::Message<'_>, sender: &str) -> Result<()> {
-    ensure!(
-        address(msg)?.eq_ignore_ascii_case(sender),
-        "unexpected CSV sender"
-    );
+async fn import(store: &Store, msg: &mail_parser::Message<'_>, policy: &CsvPolicy) -> Result<()> {
+    // The label is taken from UID SEARCH on Gmail, never from a MIME header.
     let rows = msg
         .header("X-Timetable-Rows")
-        .and_then(|v| v.as_text())
-        .context("missing control count")?
-        .trim()
-        .parse()?;
+        .map(|v| -> Result<usize> {
+            Ok(v.as_text()
+                .context("invalid control count")?
+                .trim()
+                .parse()?)
+        })
+        .transpose()?;
+    match policy {
+        CsvPolicy::Sender(sender) => {
+            ensure!(
+                address(msg)?.eq_ignore_ascii_case(sender),
+                "unexpected CSV sender"
+            );
+            ensure!(rows.is_some(), "missing control count");
+        }
+        CsvPolicy::GmailLabel(expected) => {
+            ensure!(
+                msg.attachments().count() == *expected,
+                "incomplete Gmail export"
+            );
+        }
+    }
     let id = msg.message_id().context("missing Message-ID")?;
     let dir = tempfile::tempdir()?;
     let mut files = vec![];
@@ -167,7 +203,7 @@ async fn import(store: &Store, msg: &mail_parser::Message<'_>, sender: &str) -> 
         tokio::fs::write(&path, part.contents()).await?;
         files.push(path.to_str().context("invalid temp path")?.to_owned());
     }
-    store.import(id.into(), rows, files).await?;
+    store.import_on(id.into(), rows, files, today()).await?;
     Ok(())
 }
 
@@ -184,7 +220,7 @@ impl Bot {
             .parse(raw)
             .context("invalid MIME")?;
         if label == "CSV files" {
-            return import(&self.store, &msg, &self.mail.sender).await;
+            return import(&self.store, &msg, &self.mail.policy).await;
         }
         let sender = address(&msg)?;
         if sender.eq_ignore_ascii_case(&self.mail.user) || msg.header("Auto-Submitted").is_some() {
@@ -304,6 +340,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gmail_label_checks_the_whole_export_without_custom_headers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(crate::Database::open(dir.path().into()).await?).await?;
+        let mut raw = b"Message-ID: <legacy@example.org>\r\nFrom: demo@example.org\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n".to_vec();
+        for n in 0..3 {
+            raw.extend_from_slice(format!("--test\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{n}.csv\"\r\n\r\n").as_bytes());
+            raw.extend_from_slice(
+                &encoding_rs::WINDOWS_1251
+                    .encode(include_str!("../../integration/lessons.csv"))
+                    .0,
+            );
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"--test--\r\n");
+        let msg = MessageParser::default().parse(&raw).unwrap();
+        assert!(
+            import(&store, &msg, &CsvPolicy::Sender("demo@example.org".into()))
+                .await
+                .is_err()
+        );
+        assert!(
+            import(&store, &msg, &CsvPolicy::GmailLabel(4))
+                .await
+                .is_err()
+        );
+        let bad = [b"X-Timetable-Rows: 17\r\n".as_slice(), &raw].concat();
+        let incomplete = MessageParser::default().parse(&bad).unwrap();
+        assert!(
+            import(&store, &incomplete, &CsvPolicy::GmailLabel(3))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.active.load().version, 0);
+        import(&store, &msg, &CsvPolicy::GmailLabel(3)).await?;
+        assert_eq!(store.active.load().lessons.len(), 18);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mime_count_sender_and_replay() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(crate::Database::open(dir.path().into()).await?).await?;
@@ -321,7 +396,7 @@ mod tests {
             );
             raw.extend_from_slice(b"\r\n--test--\r\n");
             let msg = MessageParser::default().parse(&raw).unwrap();
-            let res = import(&store, &msg, sender).await;
+            let res = import(&store, &msg, &CsvPolicy::Sender(sender.into())).await;
             assert_eq!(res.is_ok(), ok, "{res:?}");
             assert_eq!(store.active.load().version, i64::from(ok));
         }
