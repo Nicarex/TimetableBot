@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use tokio::{sync::Mutex, task::spawn_blocking};
 
 const APPLICATION_ID: i32 = 0x54544254; // TTBT
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 pub struct Database(Arc<Mutex<Connection>>);
 
@@ -56,6 +56,9 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     }
     if version < 3 {
         tx.execute_batch(include_str!("subscriptions.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("queue.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

@@ -110,3 +110,35 @@ fn user_commands_persist_between_processes() {
     run(&["user", "telegram", "1", "clear"]);
     assert!(run(&["user", "telegram", "1", "settings"]).starts_with("Нет сохраненных групп"));
 }
+
+#[test]
+fn simulate_queue_across_processes() {
+    let dir = tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let result = bot().current_dir(dir.path()).args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let date = (chrono::Utc::now() + chrono::TimeDelta::hours(3)).date_naive();
+    for (id, subject) in [("one", "Math"), ("two", "Physics")] {
+        let csv = format!(
+            "Group;Date;Les;Subg;Name;Subj_type;Themas;Subject;Aud\nA101;{};1;0;Smith;L;;{subject}; room\n",
+            date.format("%-d-%m-%Y")
+        );
+        std::fs::write(dir.path().join("input.csv"), csv).unwrap();
+        run(&["import", id, "1", "input.csv"]);
+        if id == "one" {
+            run(&["user", "telegram", "1", "subscribe", "A101"]);
+        }
+    }
+    assert_eq!(run(&["queue", "status"]), "telegram pending 2\n");
+    assert!(run(&["queue", "simulate"]).contains("для группы A101"));
+    run(&["import", "two", "1", "input.csv"]);
+    let rest = run(&["queue", "simulate", "all"]);
+    assert!(rest.contains("Physics") && !rest.contains("Изменения"));
+    assert_eq!(run(&["queue", "status"]), "telegram done 2\n");
+}

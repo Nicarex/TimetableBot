@@ -35,7 +35,12 @@ impl Fixture {
         assert!(!errors);
         fs::write(&path, encoded)?;
         self.store
-            .import(id.into(), count, vec![path.to_str().unwrap().into()])
+            .import_on(
+                id.into(),
+                count,
+                vec![path.to_str().unwrap().into()],
+                date(),
+            )
             .await
     }
 
@@ -293,3 +298,5 @@ async fn benchmark_schedule() -> Result<()> {
 }
 
 mod users;
+
+mod queue;

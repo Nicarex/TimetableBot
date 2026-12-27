@@ -13,7 +13,7 @@ pub fn today() -> NaiveDate {
     (Utc::now() + chrono::TimeDelta::hours(3)).date_naive()
 }
 
-fn monday(date: NaiveDate) -> NaiveDate {
+pub fn monday(date: NaiveDate) -> NaiveDate {
     date - Days::new(date.weekday().num_days_from_monday().into())
 }
 
@@ -279,6 +279,8 @@ pub fn html(text: &str) -> String {
                 "h2",
                 "color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 5px; margin-top: 25px;",
             )
+        } else if line.starts_with("Изменения в расписании ") {
+            ("p", "")
         } else if DAYS.iter().any(|d| line.starts_with(d)) {
             (
                 "h3",
@@ -300,7 +302,11 @@ pub fn html(text: &str) -> String {
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        write!(result, r#"<{tag} style="{style}">{escaped}</{tag}>"#).unwrap();
+        if style.is_empty() {
+            write!(result, "<{tag}>{escaped}</{tag}>").unwrap();
+        } else {
+            write!(result, r#"<{tag} style="{style}">{escaped}</{tag}>"#).unwrap();
+        }
     }
     result
 }

@@ -1,0 +1,275 @@
+use std::{fmt::Write, time::Duration};
+
+use anyhow::Result;
+use chrono::{Days, NaiveDate, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::{
+    database::Database,
+    schedule::{self, Kind, Snapshot},
+};
+
+pub fn enqueue(
+    tx: &Transaction<'_>,
+    old: &Snapshot,
+    new: &Snapshot,
+    date: NaiveDate,
+) -> Result<()> {
+    let monday = schedule::monday(date);
+    let mut recipients = tx.prepare(
+        "SELECT t.user_id,t.platform,t.lesson_time,c.entity,c.name,c.monday
+         FROM schedule_changes c JOIN notification_targets t USING(entity,name)
+         WHERE c.version=? AND c.monday IN (?,?)
+         ORDER BY t.user_id,c.entity DESC,c.monday,c.name",
+    )?;
+    let mut rows = recipients.query(params![new.version, monday, monday + Days::new(7)])?;
+    let mut insert =
+        tx.prepare("INSERT INTO deliveries(version,user_id,part,channel,body) VALUES (?,?,?,?,?)")?;
+    let mut email = String::new();
+    let mut user = 0;
+    let mut part = 0;
+    while let Some(row) = rows.next()? {
+        let uid: i64 = row.get(0)?;
+        if user != uid {
+            if !email.is_empty() {
+                insert.execute(params![
+                    new.version,
+                    user,
+                    0,
+                    "email",
+                    schedule::html(&email)
+                ])?;
+                email.clear();
+            }
+            user = uid;
+            part = 0;
+        }
+        let platform: String = row.get(1)?;
+        let time: bool = row.get(2)?;
+        let (kind, target) = match row.get::<_, String>(3)?.as_str() {
+            "group" => (Kind::Group, "группы"),
+            "teacher" => (Kind::Teacher, "преподавателя"),
+            _ => anyhow::bail!("invalid entity"),
+        };
+        let name: String = row.get(4)?;
+        let next = row.get::<_, NaiveDate>(5)? != monday;
+        let answer = new.answer(kind, &name, date, next, time);
+        if answer == old.answer(kind, &name, date, next, time) {
+            continue;
+        }
+        let period = if next {
+            "следующую"
+        } else {
+            "текущую"
+        };
+        let title = format!("Изменения в расписании на {period} неделю для {target} {name}");
+        if platform == "email" {
+            writeln!(email, "{title}\n{answer}\n")?;
+        } else {
+            let channel = match platform.as_str() {
+                "vk_user" | "vk_chat" => "vk",
+                other => other,
+            };
+            let body = if platform == "discord" {
+                answer.to_string()
+            } else {
+                format!("➡ {answer}")
+            };
+            for message in [format!("➡ {title}"), body] {
+                insert.execute(params![new.version, user, part, channel, message])?;
+                part += 1;
+            }
+        }
+    }
+    if !email.is_empty() {
+        insert.execute(params![
+            new.version,
+            user,
+            0,
+            "email",
+            schedule::html(&email)
+        ])?;
+    }
+    Ok(())
+}
+
+pub fn cancel(conn: &Connection, user: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE deliveries SET state='cancelled',lease_until=NULL
+        WHERE user_id=? AND state IN ('pending','leased')",
+        [user],
+    )?;
+    Ok(())
+}
+
+const LEASE_MS: i64 = 60_000;
+const MAX_ATTEMPTS: i64 = 5;
+
+#[derive(Debug)]
+pub struct Message {
+    pub id: i64,
+    pub attempt: i64,
+    pub platform: String,
+    pub recipient: String,
+    pub body: String,
+}
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Delivered,
+    Retry,
+    Limited(u32),
+    Rejected,
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+const NEXT_MESSAGE: &str = "
+    SELECT d.id,d.attempts,u.platform,u.platform_id,d.body
+    FROM channel_heads h JOIN deliveries d ON d.id=h.id
+    JOIN users u ON u.id=d.user_id
+    WHERE h.ready_at<=?
+    ORDER BY h.ready_at,d.id LIMIT 1";
+
+impl Database {
+    pub async fn claim(&self) -> Result<Option<Message>> {
+        self.run(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let at = now();
+            tx.execute(
+                "UPDATE deliveries SET lease_until=NULL,
+                    state=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END
+                 WHERE state='leased' AND lease_until<=?",
+                params![MAX_ATTEMPTS, at],
+            )?;
+            let message = tx.query_row(
+                NEXT_MESSAGE,
+                [at],
+                |r| Ok(Message {
+                    id: r.get(0)?,
+                    attempt: r.get::<_, i64>(1)? + 1,
+                    platform: r.get(2)?,
+                    recipient: r.get(3)?,
+                    body: r.get(4)?,
+                }),
+            ).optional()?;
+            if let Some(job) = &message {
+                tx.execute(
+                    "UPDATE deliveries SET state='leased', attempts=attempts+1, lease_until=? WHERE id=?",
+                    params![at + LEASE_MS, job.id],
+                )?;
+                tx.execute(
+                    "UPDATE channels SET next_at=?+spacing_ms
+                     WHERE name=(SELECT channel FROM deliveries WHERE id=?)",
+                    params![at, job.id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(message)
+        }).await
+    }
+
+    pub async fn finish(&self, job: Message, outcome: Outcome) -> Result<bool> {
+        self.run(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let at = now();
+            let (state, due) = match outcome {
+                Outcome::Delivered => ("done", 0),
+                Outcome::Rejected => ("failed", 0),
+                Outcome::Retry | Outcome::Limited(_) if job.attempt >= MAX_ATTEMPTS => {
+                    ("failed", 0)
+                }
+                Outcome::Retry => ("pending", at + 1000 * (1_i64 << (job.attempt - 1))),
+                Outcome::Limited(seconds) => ("pending", at + i64::from(seconds.max(1)) * 1000),
+            };
+            // Attempt number is the fencing token, including after process restart.
+            let changed = tx.execute(
+                "UPDATE deliveries SET state=?, due_at=?, lease_until=NULL
+                WHERE id=? AND attempts=? AND state='leased' AND lease_until>?",
+                params![state, due, job.id, job.attempt, at],
+            )?;
+            if changed == 1
+                && let Outcome::Limited(seconds) = outcome
+            {
+                tx.execute(
+                    "UPDATE channels SET next_at=max(next_at,?)
+                    WHERE name=(SELECT channel FROM deliveries WHERE id=?)",
+                    params![at + i64::from(seconds.max(1)) * 1000, job.id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    pub async fn dispatch_one<F>(&self, send: F) -> Result<bool>
+    where
+        F: AsyncFnOnce(&Message) -> Outcome,
+    {
+        let Some(job) = self.claim().await? else {
+            return Ok(false);
+        };
+        // No SQLite transaction or connection guard survives across this await.
+        let result = tokio::time::timeout(Duration::from_secs(30), send(&job))
+            .await
+            .unwrap_or(Outcome::Retry);
+        if !self.finish(job, result).await? {
+            tracing::warn!("Delivery lease expired or was cancelled");
+        }
+        Ok(true)
+    }
+
+    pub async fn drain<F>(&self, send: F) -> Result<()>
+    where
+        F: AsyncFn(&Message) -> Outcome,
+    {
+        loop {
+            if self.dispatch_one(&send).await? {
+                continue;
+            }
+            let wake = self
+                .run(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT min(at) FROM (
+                            SELECT ready_at AS at FROM channel_heads
+                            UNION ALL
+                            SELECT min(lease_until) FROM deliveries WHERE state='leased'
+                        )",
+                        [],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )?)
+                })
+                .await?;
+            let Some(at) = wake else { return Ok(()) };
+            tokio::time::sleep(Duration::from_millis((at - now()).clamp(1, 1000) as u64)).await;
+        }
+    }
+
+    pub async fn status(&self) -> Result<String> {
+        self.run(|conn| {
+            let mut query = conn.prepare(
+                "SELECT channel,state,count(*) FROM deliveries
+                GROUP BY channel,state ORDER BY channel,state",
+            )?;
+            let mut rows = query.query([])?;
+            let mut output = String::new();
+            while let Some(row) = rows.next()? {
+                writeln!(
+                    output,
+                    "{} {} {}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?
+                )?;
+            }
+            if output.is_empty() {
+                output.push_str("empty\n");
+            }
+            Ok(output)
+        })
+        .await
+    }
+}

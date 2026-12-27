@@ -237,6 +237,9 @@ fn handle(
     let status = |same| if same { "уже" } else { "успешно" };
     match command {
         Notifications(on) => {
+            if !on {
+                crate::queue::cancel(conn, uid)?;
+            }
             conn.execute(
                 "UPDATE users SET notification=? WHERE id=?",
                 params![on, uid],
@@ -259,6 +262,7 @@ fn handle(
             ))
         }
         Clear => {
+            crate::queue::cancel(conn, uid)?;
             let count = conn.execute("DELETE FROM subscriptions WHERE user_id=?", [uid])?;
             Ok(if count == 0 {
                 "Нет сохраненных групп или преподавателей для удаления"

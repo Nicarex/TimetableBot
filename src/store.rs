@@ -30,6 +30,17 @@ impl Store {
         expected: usize,
         files: Vec<String>,
     ) -> Result<bool> {
+        self.import_on(message, expected, files, schedule::today())
+            .await
+    }
+
+    pub(crate) async fn import_on(
+        &self,
+        message: String,
+        expected: usize,
+        files: Vec<String>,
+        date: chrono::NaiveDate,
+    ) -> Result<bool> {
         ensure!(!message.trim().is_empty(), "empty message ID");
         let active = self.active.clone();
         // Database::run serializes imports through publication, even on task cancellation.
@@ -63,7 +74,8 @@ impl Store {
                         insert.execute(params![id, kind.label(), name, week])?;
                     }
                 }
-                let snapshot = Snapshot::build(id, rows, schedule::today());
+                let snapshot = Snapshot::build(id, rows, date);
+                crate::queue::enqueue(&tx, &previous, &snapshot, date)?;
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
                 tx.commit()?;

@@ -1,6 +1,7 @@
 mod config;
 mod database;
 mod lesson;
+mod queue;
 mod schedule;
 mod store;
 mod users;
@@ -42,6 +43,32 @@ async fn run(config: Config) -> Result<()> {
             version = store.active.load().version,
             "Storage check passed"
         ),
+        [cmd, action] if cmd == "queue" && action == "status" => {
+            print!("{}", store.db.status().await?)
+        }
+        [cmd, action, options @ ..] if cmd == "queue" && action == "simulate" => {
+            use queue::Outcome;
+            let outcome = match options {
+                [] => Outcome::Delivered,
+                [flag] if flag == "all" => Outcome::Delivered,
+                [flag] if flag == "retry" => Outcome::Retry,
+                [flag] if flag == "reject" => Outcome::Rejected,
+                [flag, seconds] if flag == "limit" => Outcome::Limited(seconds.parse()?),
+                _ => bail!("expected queue simulate [all|retry|reject|limit SECONDS]"),
+            };
+            let simulate = async |job: &queue::Message| {
+                println!(
+                    "simulation #{} attempt={} platform={} recipient={}\n{}",
+                    job.id, job.attempt, job.platform, job.recipient, job.body
+                );
+                outcome
+            };
+            if matches!(options, [flag] if flag == "all") {
+                store.db.drain(simulate).await?;
+            } else if !store.db.dispatch_one(simulate).await? {
+                println!("idle");
+            }
+        }
         [cmd, message, count, files @ ..] if cmd == "import" && !files.is_empty() => {
             let changed = store
                 .import(message.clone(), count.parse()?, files.to_vec())
@@ -101,7 +128,7 @@ async fn run(config: Config) -> Result<()> {
             println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(
-            "expected user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
+            "expected queue status|simulate, user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
         ),
     }
     Ok(())

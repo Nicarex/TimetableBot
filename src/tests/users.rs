@@ -174,7 +174,8 @@ async fn upgrade_v2_keeps_active_schedule() -> Result<()> {
         .db
         .run(|conn| {
             conn.execute_batch(
-                "DROP VIEW notification_targets;
+                "DROP VIEW channel_heads; DROP TABLE deliveries; DROP TABLE channels;
+                DROP VIEW notification_targets;
                 DROP TABLE subscriptions;
                 DROP TABLE users;
                 PRAGMA user_version=2;",

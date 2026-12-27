@@ -1,0 +1,274 @@
+use super::*;
+use crate::{
+    queue::{Message, Outcome::*},
+    users::Command::*,
+};
+
+async fn setup(platforms: &[&str]) -> Result<Fixture> {
+    let f = Fixture::new().await?;
+    for platform in platforms {
+        f.store.user(platform, "1", Subscribe(GROUP.into())).await?;
+    }
+    // Keep tests independent of runner speed. Rate-limit tests set explicit deadlines.
+    sql(&f.store.db, "UPDATE channels SET spacing_ms=0").await?;
+    Ok(f)
+}
+
+async fn sql(db: &Database, statement: &'static str) -> Result<()> {
+    db.run(move |conn| {
+        conn.execute_batch(statement)?;
+        Ok(())
+    })
+    .await
+}
+
+fn changed() -> String {
+    SOURCE.replacen("Алгебра", "Физика", 1)
+}
+
+#[tokio::test]
+async fn atomic_import_deduplicates_and_freezes_content() -> Result<()> {
+    let f = setup(&["telegram", "discord"]).await?;
+    f.store.user("discord", "1", Notifications(false)).await?;
+    f.store.user("telegram", "1", LessonTime(false)).await?;
+    let db = &f.store.db;
+    sql(
+        db,
+        "CREATE TRIGGER broken BEFORE INSERT ON deliveries WHEN NEW.part=1
+        BEGIN SELECT RAISE(ABORT,'test'); END;",
+    )
+    .await?;
+    assert!(f.import("change", 6, &changed()).await.is_err());
+    assert_eq!(f.store.active.load().version, 1);
+    assert_eq!(db.status().await?, "empty\n");
+    assert!(f.changes().await?.is_empty());
+    sql(db, "DROP TRIGGER broken").await?;
+    assert!(f.import("change", 6, &changed()).await?);
+    assert!(!f.import("change", 6, SOURCE).await?);
+    assert!(!f.import("same", 6, &changed()).await?);
+    assert_eq!(db.status().await?, "telegram pending 2\n");
+    assert!(f.import("back", 6, SOURCE).await?);
+    let output = std::sync::Mutex::new(Vec::new());
+    db.drain(async |m: &Message| {
+        output.lock().unwrap().push(m.body.clone());
+        Delivered
+    })
+    .await?;
+    let parts = output.into_inner().unwrap();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(
+        parts[0],
+        "➡ Изменения в расписании на текущую неделю для группы А101"
+    );
+    assert!(parts[1].contains("Физика") && !parts[1].contains("09:00"));
+    assert!(!parts[3].contains("Физика"));
+    assert_eq!(db.status().await?, "telegram done 4\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_after_interrupted_send_reclaims_only_unconfirmed_part() -> Result<()> {
+    let f = setup(&["telegram"]).await?;
+    f.import("change", 6, &changed()).await?;
+    let db = &f.store.db;
+    assert!(db.dispatch_one(async |_| Delivered).await?);
+    let abandoned = db.claim().await?.unwrap();
+    assert!(abandoned.body.contains("Физика"));
+    drop(f.store);
+    let store = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    assert!(!store.import("change".into(), 6, vec![]).await?);
+    let db = &store.db;
+    assert!(db.claim().await?.is_none());
+    sql(
+        db,
+        "UPDATE deliveries SET lease_until=0 WHERE state='leased'",
+    )
+    .await?;
+    let fresh = db.claim().await?.unwrap();
+    assert_eq!((fresh.id, fresh.attempt), (abandoned.id, 2));
+    assert!(!db.finish(abandoned, Delivered).await?);
+    assert!(db.finish(fresh, Delivered).await?);
+    assert!(db.claim().await?.is_none());
+    assert_eq!(db.status().await?, "telegram done 2\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_connections_and_opt_out_during_send() -> Result<()> {
+    let f = setup(&["telegram"]).await?;
+    f.import("change", 6, &changed()).await?;
+    let other = Database::open(f.dir.path().into()).await?;
+    let db = &f.store.db;
+    let (a, b) = tokio::join!(db.claim(), other.claim());
+    let jobs: Vec<_> = [a?, b?].into_iter().flatten().collect();
+    assert_eq!(jobs.len(), 1);
+    sql(
+        db,
+        "UPDATE deliveries SET lease_until=0 WHERE state='leased'",
+    )
+    .await?;
+    let dispatch = db.dispatch_one(async |_| {
+        // Re-enter the same connection while the sender is in flight.
+        f.store
+            .user("telegram", "1", Notifications(false))
+            .await
+            .unwrap();
+        Delivered
+    });
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), dispatch).await??);
+    assert_eq!(db.status().await?, "telegram cancelled 2\n");
+    f.store.user("telegram", "1", Notifications(true)).await?;
+    assert!(db.claim().await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limit_is_persistent_and_shared_only_within_vk() -> Result<()> {
+    let f = setup(&["vk_chat", "vk_user", "discord"]).await?;
+    f.import("change", 6, &changed()).await?;
+    let db = &f.store.db;
+    let first = db.claim().await?.unwrap();
+    assert_eq!(first.platform, "vk_chat");
+    db.finish(first, Limited(300)).await?;
+    let other = Database::open(f.dir.path().into()).await?;
+    let discord = other.claim().await?.unwrap();
+    assert_eq!(discord.platform, "discord");
+    other.finish(discord, Rejected).await?;
+    assert!(other.claim().await?.is_none());
+    assert_eq!(
+        db.status().await?,
+        "discord cancelled 1\ndiscord failed 1\nvk pending 4\n"
+    );
+    sql(db, "UPDATE channels SET next_at=0").await?;
+    assert_eq!(db.claim().await?.unwrap().platform, "vk_user");
+    Ok(())
+}
+
+#[tokio::test]
+async fn retries_have_backoff_and_a_limit() -> Result<()> {
+    let f = setup(&["telegram"]).await?;
+    f.import("change", 6, &changed()).await?;
+    let db = &f.store.db;
+    for attempt in 1..=5 {
+        let job = db.claim().await?.unwrap();
+        assert_eq!(job.attempt, attempt);
+        assert!(db.finish(job, Retry).await?);
+        assert!(db.claim().await?.is_none());
+        sql(db, "UPDATE deliveries SET due_at=0").await?;
+    }
+    assert_eq!(
+        db.status().await?,
+        "telegram cancelled 1\ntelegram failed 1\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn email_batches_moves_and_cancellations_and_skips_distant_changes() -> Result<()> {
+    let f = setup(&["email", "vk_user"]).await?;
+    f.store.user("email", "1", Subscribe(NAME.into())).await?;
+    let distant = SOURCE.replace("Геометрия", "Другое");
+    f.import("later", 6, &distant).await?;
+    let db = &f.store.db;
+    assert_eq!(db.status().await?, "empty\n");
+    let moved = distant.replace("7-02-2024;2;1", "13-02-2024;4;1");
+    f.import("move", 6, &moved).await?;
+    f.store.user("vk_user", "1", Clear).await?;
+    let email = db.claim().await?.unwrap();
+    assert_eq!(email.platform, "email");
+    assert_eq!(email.body.matches("Изменения в расписании").count(), 4);
+    assert!(email.body.contains("следующую неделю для группы А101</p>"));
+    assert!(email.body.contains("<h2 "));
+    db.finish(email, Delivered).await?;
+    assert!(db.claim().await?.is_none());
+    let cancelled = moved
+        .lines()
+        .filter(|l| !l.contains("12-02") && !l.contains("13-02"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    f.import("cancel", 4, &cancelled).await?;
+    let email = db.claim().await?.unwrap();
+    assert_eq!(
+        email
+            .body
+            .matches("Не найдено занятий на следующую неделю")
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_in_sender_then_restart_and_replay() -> Result<()> {
+    // The child exits inside the fake transport, after the lease commit and before ack.
+    const CHILD: &str = "TIMETABLE_TEST_QUEUE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let db = Database::open(std::env::current_dir()?).await?;
+        db.dispatch_one(async |job| {
+            assert_eq!(job.attempt, 1);
+            assert!(job.body.contains("Изменения"));
+            std::process::exit(42)
+        })
+        .await?;
+        anyhow::bail!("no delivery in child")
+    }
+    let f = setup(&["telegram"]).await?;
+    f.import("changed", 6, &changed()).await?;
+    drop(f.store);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "tests::queue::crash_in_sender_then_restart_and_replay",
+        ])
+        .env(CHILD, "1")
+        .current_dir(f.dir.path())
+        .status()?;
+    assert_eq!(status.code(), Some(42));
+    let store = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    assert!(!store.import("changed".into(), 6, vec![]).await?);
+    assert_eq!(
+        store.db.status().await?,
+        "telegram leased 1\ntelegram pending 1\n"
+    );
+    sql(
+        &store.db,
+        "UPDATE deliveries SET lease_until=0 WHERE state='leased'",
+    )
+    .await?;
+    store
+        .db
+        .drain(async |job: &Message| {
+            assert_eq!(
+                job.attempt,
+                if job.body.contains("Изменения") {
+                    2
+                } else {
+                    1
+                }
+            );
+            Delivered
+        })
+        .await?;
+    assert_eq!(store.db.status().await?, "telegram done 2\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_v3_preserves_subscriptions_without_replaying_history() -> Result<()> {
+    let f = setup(&["telegram"]).await?;
+    f.import("before", 6, &changed()).await?;
+    sql(
+        &f.store.db,
+        "DROP VIEW channel_heads; DROP TABLE deliveries; DROP TABLE channels;
+        PRAGMA user_version=3;",
+    )
+    .await?;
+    drop(f.store);
+    let store = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    assert_eq!(store.db.status().await?, "empty\n");
+    assert_eq!(store.active.load().version, 2);
+    let upgraded = Fixture { dir: f.dir, store };
+    upgraded.import("after", 6, SOURCE).await?;
+    assert_eq!(upgraded.store.db.status().await?, "telegram pending 2\n");
+    Ok(())
+}
