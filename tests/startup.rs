@@ -79,3 +79,34 @@ fn import_then_query_from_another_process() {
     let text = String::from_utf8(result.stdout).unwrap();
     assert!(text.contains("3. (ГК) Алгебра"));
 }
+
+#[test]
+fn user_commands_persist_between_processes() {
+    let dir = tempdir().unwrap();
+    let (csv, _, _) = encoding_rs::WINDOWS_1251.encode(include_str!("../integration/lessons.csv"));
+    std::fs::write(dir.path().join("input.csv"), csv).unwrap();
+    let run = |args: &[&str]| {
+        let result = bot().current_dir(dir.path()).args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    run(&["import", "fixture", "6", "input.csv"]);
+    run(&["user", "telegram", "1", "subscribe", "А101 Петров П.П."]);
+    run(&["user", "telegram", "1", "time", "off"]);
+    let text = run(&["user", "telegram", "1", "week", "current", "2024-02-07"]);
+    assert_eq!(text.matches("Cut\n").count(), 2);
+    assert!(!text.contains("09:00"));
+    assert!(
+        run(&["user", "telegram", "1", "workload", "next", "2024-02-07"]).contains("март - 2 ч.")
+    );
+    assert_eq!(
+        run(&["user", "telegram", "2", "settings"]),
+        "Для вас нет сохраненных параметров\n"
+    );
+    run(&["user", "telegram", "1", "clear"]);
+    assert!(run(&["user", "telegram", "1", "settings"]).starts_with("Нет сохраненных групп"));
+}

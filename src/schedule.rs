@@ -74,6 +74,7 @@ pub struct Snapshot {
     pub version: i64,
     pub lessons: Vec<Lesson>,
     weeks: HashMap<Key, Week>,
+    pub names: BTreeSet<(Kind, String)>,
 }
 
 impl Snapshot {
@@ -82,6 +83,7 @@ impl Snapshot {
             version,
             lessons,
             weeks: HashMap::new(),
+            names: BTreeSet::new(),
         };
         for (i, row) in result.lessons.iter().enumerate() {
             for key in keys(row) {
@@ -90,6 +92,7 @@ impl Snapshot {
         }
         let start = monday(date);
         for (key, week) in &result.weeks {
+            result.names.insert((key.0, key.1.clone()));
             if key.2 == start || key.2 == start + Days::new(7) {
                 for time in [true, false] {
                     result.cached(key, week, time);
@@ -203,4 +206,101 @@ fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> 
         }
     }
     out
+}
+
+impl Snapshot {
+    pub fn workload(&self, teacher: &str, month: NaiveDate) -> String {
+        const MONTHS: [&str; 12] = [
+            "январь",
+            "февраль",
+            "март",
+            "апрель",
+            "май",
+            "июнь",
+            "июль",
+            "август",
+            "сентябрь",
+            "октябрь",
+            "ноябрь",
+            "декабрь",
+        ];
+        let first = month.with_day(1).unwrap();
+        let mut week = monday(first);
+        let mut hours = 0;
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        let mut last = None;
+        // A shared lecture counts once even if several groups attend.
+        while week <= first || week.month() == month.month() {
+            if let Some(rows) = self.weeks.get(&Key(Kind::Teacher, teacher.into(), week)) {
+                for &index in &rows.indices {
+                    let row = &self.lessons[index];
+                    if row.day.month() != month.month() || last == Some((row.day, row.slot)) {
+                        continue;
+                    }
+                    last = Some((row.day, row.slot));
+                    hours += match row.kind.as_str() {
+                        "ГК" | "Консультация" | "Проверка" => 1,
+                        _ => 2,
+                    };
+                    if let Some((_, count)) = counts.iter_mut().find(|(kind, _)| *kind == row.kind)
+                    {
+                        *count += 1;
+                    } else {
+                        counts.push((&row.kind, 1));
+                    }
+                }
+            }
+            week += chrono::TimeDelta::weeks(1);
+        }
+        let mut text = format!(
+            "Преподаватель {teacher}\nИтого за {} - {hours} ч. занятий",
+            MONTHS[month.month0() as usize]
+        );
+        if hours > 0 {
+            text.push_str("\nТипы занятий:");
+            for (kind, count) in counts {
+                write!(text, "\n{kind} - {count}").unwrap();
+            }
+        }
+        text
+    }
+}
+
+pub fn html(text: &str) -> String {
+    let mut result = String::new();
+    for line in text.split('\n').map(str::trim) {
+        if line.is_empty() {
+            result.push_str("<br>");
+            continue;
+        }
+        let (tag, style) = if line.starts_with("Группа ") || line.starts_with("Преподаватель ")
+        {
+            (
+                "h2",
+                "color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 5px; margin-top: 25px;",
+            )
+        } else if DAYS.iter().any(|d| line.starts_with(d)) {
+            (
+                "h3",
+                "color: #2980b9; margin: 15px 0 5px 0; background-color: #eaf2f8; padding: 5px 10px; border-radius: 4px;",
+            )
+        } else if line.starts_with(|c: char| c.is_ascii_digit()) {
+            if line.ends_with(". -") {
+                ("div", "padding: 3px 10px; color: #bbb;")
+            } else {
+                (
+                    "div",
+                    "padding: 4px 10px; border-left: 3px solid #3498db; margin: 2px 0; background-color: #fafafa;",
+                )
+            }
+        } else {
+            ("p", "color: #999; font-style: italic;")
+        };
+        let escaped = line
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        write!(result, r#"<{tag} style="{style}">{escaped}</{tag}>"#).unwrap();
+    }
+    result
 }

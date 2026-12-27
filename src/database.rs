@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use tokio::{sync::Mutex, task::spawn_blocking};
 
 const APPLICATION_ID: i32 = 0x54544254; // TTBT
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Database(Arc<Mutex<Connection>>);
 
@@ -47,12 +47,15 @@ fn initialize(conn: &mut Connection) -> Result<()> {
     } else {
         ensure!(id == APPLICATION_ID, "unexpected SQLite application ID");
         ensure!(
-            matches!(version, 1 | SCHEMA_VERSION),
+            (1..=SCHEMA_VERSION).contains(&version),
             "unsupported schema version {version}"
         );
     }
-    if version < SCHEMA_VERSION {
+    if version < 2 {
         tx.execute_batch(include_str!("schema.sql"))?;
+    }
+    if version < 3 {
+        tx.execute_batch(include_str!("subscriptions.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

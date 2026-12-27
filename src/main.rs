@@ -3,16 +3,18 @@ mod database;
 mod lesson;
 mod schedule;
 mod store;
+mod users;
 
 use std::process::ExitCode;
 
 use anyhow::{Result, bail, ensure};
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 use config::Config;
 use database::Database;
 use schedule::Kind;
 use store::Store;
 use tracing::{error, info};
+use users::Command;
 
 #[tokio::main]
 async fn main() -> Result<ExitCode> {
@@ -50,38 +52,73 @@ async fn run(config: Config) -> Result<()> {
                 "Import complete"
             );
         }
+        [cmd, platform, id, action, options @ ..] if cmd == "user" => {
+            let command = match (action.as_str(), options) {
+                ("subscribe", [request]) => Command::Subscribe(request.clone()),
+                ("settings", []) => Command::Settings,
+                ("clear", []) => Command::Clear,
+                ("notifications" | "time", [value]) => {
+                    let on = match value.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => bail!("expected on or off"),
+                    };
+                    if action == "time" {
+                        Command::LessonTime(on)
+                    } else {
+                        Command::Notifications(on)
+                    }
+                }
+                ("week" | "workload", [period, dates @ ..]) => {
+                    let (date, next) = period_date(period, dates)?;
+                    if action == "week" {
+                        Command::Week(date, next)
+                    } else {
+                        Command::Workload(date, next)
+                    }
+                }
+                _ => bail!(
+                    "expected subscribe TEXT, settings, clear, notifications|time on|off or week|workload current|next [YYYY-MM-DD]"
+                ),
+            };
+            if let Some(reply) = store.user(platform, id, command).await? {
+                println!("{reply}");
+            }
+        }
         [cmd, entity, name, period, options @ ..] if cmd == "week" => {
             let kind = match entity.as_str() {
                 "group" => Kind::Group,
                 "teacher" => Kind::Teacher,
                 _ => bail!("expected group or teacher"),
             };
-            ensure!(
-                matches!(period.as_str(), "current" | "next"),
-                "expected current or next"
-            );
             let (dates, time) = match options {
                 [dates @ .., flag] if flag == "--no-time" => (dates, false),
                 _ => (options, true),
             };
-            let date = match dates {
-                [] => schedule::today(),
-                [date] => date.parse()?,
-                _ => bail!("expected [YYYY-MM-DD] [--no-time]"),
-            };
-            ensure!((1..=9999).contains(&date.year()), "invalid year");
+            let (date, next) = period_date(period, dates)?;
             let snapshot = store.active.load();
             ensure!(snapshot.version > 0, "no active schedule");
-            println!(
-                "{}",
-                snapshot.answer(kind, name, date, period == "next", time)
-            );
+            println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(
-            "expected import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
+            "expected user PLATFORM ID ACTION, import MESSAGE ROWS FILE... or week group|teacher NAME current|next [YYYY-MM-DD] [--no-time]"
         ),
     }
     Ok(())
+}
+
+fn period_date(period: &str, dates: &[String]) -> Result<(NaiveDate, bool)> {
+    ensure!(
+        matches!(period, "current" | "next"),
+        "expected current or next"
+    );
+    let date: NaiveDate = match dates {
+        [] => schedule::today(),
+        [date] => date.parse()?,
+        _ => bail!("expected optional YYYY-MM-DD"),
+    };
+    ensure!((1..=9999).contains(&date.year()), "invalid year");
+    Ok((date, period == "next"))
 }
 
 #[cfg(test)]

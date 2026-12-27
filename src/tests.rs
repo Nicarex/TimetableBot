@@ -291,3 +291,5 @@ async fn benchmark_schedule() -> Result<()> {
     }
     Ok(())
 }
+
+mod users;
