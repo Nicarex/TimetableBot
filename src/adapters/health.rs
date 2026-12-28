@@ -34,6 +34,7 @@ async fn respond(store: &Store, mut socket: TcpStream) -> Result<()> {
     } else if let Ok(seconds) = age(store).await {
         ("200 OK", seconds.to_string())
     } else {
+        crate::telemetry::poll_error("health.ready");
         ("503 Service Unavailable", String::new())
     };
     socket

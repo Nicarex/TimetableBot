@@ -52,12 +52,18 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
         discord: setting("DISCORD_TOKEN")?,
         mail: mail::Account::load()?,
     });
-    let listener = health::bind(&bot.store).await?;
-    tracing::info!(
-        event = "bot_started",
-        schedule_version = bot.store.active.load().version,
-        "Bot started"
-    );
+    let startup = crate::telemetry::span("bot.startup");
+    let listener =
+        opentelemetry::trace::FutureExt::with_context(health::bind(&bot.store), startup.clone())
+            .await?;
+    {
+        let _guard = startup.attach();
+        tracing::info!(
+            event = "bot_started",
+            schedule_version = bot.store.active.load().version,
+            "Bot started"
+        );
+    }
     // Transport errors may contain tokens or private message data.
     tokio::try_join!(
         health::listen(&bot.store, listener),
@@ -178,7 +184,10 @@ impl Store {
                 Action::CalendarLinks => {
                     let result = tokio::time::timeout(
                         Duration::from_secs(60),
-                        calendar::links(root, platform, id),
+                        crate::telemetry::request(
+                            "calendar.links",
+                            calendar::links(root, platform, id),
+                        ),
                     )
                     .await;
                     if let Ok(Ok(messages)) = result {
@@ -203,7 +212,12 @@ impl Store {
                 }
                 Action::File(report) => {
                     let selection = Selection::Subscriptions(platform.into(), id.into());
-                    match self.export(root.into(), selection, report).await {
+                    match crate::telemetry::request(
+                        "report.export",
+                        self.export(root.into(), selection, report),
+                    )
+                    .await
+                    {
                         Ok(paths) => {
                             reply.files.extend(paths);
                             if platform != "email" {
@@ -224,7 +238,12 @@ impl Store {
                 }
                 Action::User(command) => {
                     let split = matches!(command, Command::Week(..) | Command::Workload(..));
-                    let text = self.user(platform, id, command).await?.unwrap_or_else(|| {
+                    let text = crate::telemetry::request(
+                        "command.execute",
+                        self.user(platform, id, command),
+                    )
+                    .await?
+                    .unwrap_or_else(|| {
                         if platform == "discord" {
                             "Нет распознанных групп или преподавателей"
                         } else {

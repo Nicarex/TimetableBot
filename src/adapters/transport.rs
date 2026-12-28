@@ -1,5 +1,6 @@
 use super::*;
 use chat::Chat;
+use opentelemetry::trace::FutureExt;
 use reqwest::{
     RequestBuilder,
     multipart::{Form, Part},
@@ -61,8 +62,20 @@ fn classify(status: u16, v: &Value) -> Outcome {
 }
 
 async fn response(request: RequestBuilder) -> Result<Value, Outcome> {
+    async {
+        let result = response_inner(request).await;
+        if result.is_err() {
+            crate::telemetry::failed();
+        }
+        result
+    }
+    .with_context(crate::telemetry::child("http.request"))
+    .await
+}
+async fn response_inner(request: RequestBuilder) -> Result<Value, Outcome> {
     let r = request.send().await.map_err(|_| Outcome::Retry)?;
     let status = r.status().as_u16();
+    crate::telemetry::tag("http.status_code", &status.to_string());
     let value = if status == 204 {
         Value::Null
     } else {
@@ -91,7 +104,10 @@ impl Bot {
         ))
     }
     async fn vk_api(&self, method: &str, mut params: Value) -> Result<Value, Outcome> {
-        self.pacing.vk().await;
+        self.pacing
+            .vk()
+            .with_context(crate::telemetry::child("vk.rate_limit"))
+            .await;
         params["v"] = json!("5.199");
         params["access_token"] = json!(self.vk);
         let res = response(
@@ -138,7 +154,12 @@ impl Bot {
         file: Option<&Path>,
         menu: Option<&[&str]>,
     ) -> Outcome {
-        match self.request(platform, peer, text, file, menu).await {
+        match crate::telemetry::request(
+            "message.send",
+            self.request(platform, peer, text, file, menu),
+        )
+        .await
+        {
             Ok(_) => Outcome::Delivered,
             Err(e) => e,
         }
@@ -154,7 +175,10 @@ impl Bot {
     ) -> Result<Value, Outcome> {
         match platform {
             "telegram" => {
-                self.pacing.telegram(peer).await;
+                self.pacing
+                    .telegram(peer)
+                    .with_context(crate::telemetry::child("telegram.rate_limit"))
+                    .await;
                 if let Some(path) = file {
                     return response(
                         self.tg("sendDocument").multipart(
@@ -224,6 +248,7 @@ impl Bot {
             .reply(&self.store, &self.root)
             .await
             .unwrap_or_else(|_| {
+                crate::telemetry::failed();
                 tracing::warn!(
                     event = "command_failed",
                     request_id = chat.request.id,
@@ -283,12 +308,15 @@ impl Bot {
             )
             .await;
             let Ok(data) = result else {
+                crate::telemetry::poll_error("telegram.poll");
                 sleep(Duration::from_secs(5)).await;
                 continue;
             };
             for update in data["result"].as_array().context("missing updates")? {
                 if let Some(chat) = Chat::telegram(update)
-                    && self.answer(chat, None).await.is_err()
+                    && crate::telemetry::request("telegram.request", self.answer(chat, None))
+                        .await
+                        .is_err()
                 {
                     tracing::warn!("Telegram reply failed")
                 }
@@ -300,7 +328,7 @@ impl Bot {
     pub(super) async fn vk(&self) -> Result<()> {
         loop {
             if self.vk_poll().await.is_err() {
-                tracing::warn!("VK reconnecting");
+                crate::telemetry::poll_error("vk.poll");
                 sleep(Duration::from_secs(5)).await
             }
         }
@@ -327,7 +355,9 @@ impl Bot {
             }
             for update in data["updates"].as_array().context("missing updates")? {
                 if let Some(chat) = Chat::vk(update, self.group)
-                    && self.answer(chat, None).await.is_err()
+                    && crate::telemetry::request("vk.request", self.answer(chat, None))
+                        .await
+                        .is_err()
                 {
                     tracing::warn!("VK reply failed")
                 }
@@ -347,25 +377,29 @@ impl Bot {
                 requests.join_next().await;
             }
             let bot = self.clone();
-            requests.spawn(async move {
-                let Ok(data) = serde_json::to_value(&event.0) else {
-                    return;
-                };
-                if let Some(chat) = Chat::discord(&data) {
-                    let url = format!(
-                        "{DISCORD}/interactions/{}/{}/callback",
-                        event.id, event.token
-                    );
-                    let hook = format!("webhooks/{}/{}", event.application_id, event.token);
-                    if response(bot.http.post(url).json(&json!({"type":5})))
-                        .await
-                        .is_err()
-                        || bot.answer(chat, Some(hook)).await.is_err()
-                    {
-                        tracing::warn!("Discord reply failed")
+            requests.spawn(
+                async move {
+                    let Ok(data) = serde_json::to_value(&event.0) else {
+                        return;
+                    };
+                    if let Some(chat) = Chat::discord(&data) {
+                        let url = format!(
+                            "{DISCORD}/interactions/{}/{}/callback",
+                            event.id, event.token
+                        );
+                        let hook = format!("webhooks/{}/{}", event.application_id, event.token);
+                        if response(bot.http.post(url).json(&json!({"type":5})))
+                            .await
+                            .is_err()
+                            || bot.answer(chat, Some(hook)).await.is_err()
+                        {
+                            crate::telemetry::failed();
+                            tracing::warn!("Discord reply failed")
+                        }
                     }
                 }
-            });
+                .with_context(crate::telemetry::span("discord.request")),
+            );
         }
         anyhow::bail!("gateway closed")
     }

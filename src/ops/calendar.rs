@@ -1,5 +1,6 @@
 use super::*;
 use crate::{export::ical, schedule::Kind};
+use opentelemetry::trace::FutureExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -195,7 +196,8 @@ fn prepare(
 }
 
 fn report(root: &Path, result: &str, version: i64, count: usize) {
-    let entry = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"level":if result=="failed"{"ERROR"}else{"INFO"},"event":"calendar_update","message":"Calendar publication","result":result,"schedule_version":version,"calendars":count});
+    let mut entry = json!({"timestamp":chrono::Utc::now().to_rfc3339(),"level":if result=="failed"{"ERROR"}else{"INFO"},"event":"calendar_update","message":"Calendar publication","result":result,"schedule_version":version,"calendars":count});
+    crate::telemetry::correlate(&mut entry);
     if fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -250,15 +252,8 @@ fn finish(root: &Path, reg: &mut Connection, pending: &Pending) -> Result<()> {
     Ok(())
 }
 
-async fn process(root: &Path, links: bool, publish: bool) -> Result<()> {
-    let request = if links {
-        let mut input = vec![];
-        io::stdin().take(4097).read_to_end(&mut input)?;
-        ensure!(input.len() <= 4096);
-        Some(serde_json::from_slice::<(String, String)>(&input)?)
-    } else {
-        None
-    };
+async fn process(root: &Path, request: Option<(String, String)>, publish: bool) -> Result<()> {
+    let links = request.is_some();
     let lock = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -284,6 +279,7 @@ async fn process(root: &Path, links: bool, publish: bool) -> Result<()> {
     let (targets, pending) = {
         let mut db = reader(&root.join("data").join(DB))?;
         let tx = db.transaction()?;
+        let _span = crate::telemetry::child("calendar.prepare").attach();
         prepare(root, &tx, &reg, request.as_ref())?
     };
     if !links
@@ -323,11 +319,41 @@ pub(super) async fn run(root: &Path, links: bool, publish: bool) -> Result<()> {
     if publish && fs::read_to_string(root.join("ops/state"))?.trim() != "live" {
         return Ok(());
     }
-    let result = process(root, links, publish).await;
-    if publish && result.is_err() {
-        report(root, "failed", 0, 0);
-    }
-    result
+    let mut headers = std::collections::HashMap::new();
+    let request = if links {
+        let mut input = vec![];
+        io::stdin().take(4097).read_to_end(&mut input)?;
+        ensure!(input.len() <= 4096);
+        // Keep accepting requests from the previous bot during a rolling update.
+        Some(
+            if let Ok((platform, id, carrier)) =
+                serde_json::from_slice::<(String, String, _)>(&input)
+            {
+                headers = carrier;
+                (platform, id)
+            } else {
+                serde_json::from_slice(&input)?
+            },
+        )
+    } else {
+        None
+    };
+    crate::telemetry::request(
+        if links {
+            "calendar.lookup"
+        } else {
+            "calendar.refresh"
+        },
+        async {
+            let result = process(root, request, publish).await;
+            if publish && result.is_err() {
+                report(root, "failed", 0, 0);
+            }
+            result
+        },
+    )
+    .with_context(crate::telemetry::extract(&headers))
+    .await
 }
 
 #[cfg(test)]
@@ -383,7 +409,7 @@ mod tests {
         assert!(prepare(root, &db, &reg, Some(&request))?.1.3.is_empty());
         fs::write(root.join("ops/calendar-version"), "1")?;
         import("two", &source.replace("Геометрия", "Физика")).await?;
-        process(root, false, false).await?;
+        process(root, None, false).await?;
         assert_eq!(fs::read_to_string(root.join("ops/calendar-version"))?, "1");
         let (_, next) = prepare(root, &db, &reg, None)?;
         assert_eq!(next.3.len(), 1);

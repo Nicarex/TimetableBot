@@ -102,7 +102,10 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                let (rows, order) = lesson::read(&files, expected)?;
+                let (rows, order) = {
+                    let _span = crate::telemetry::child("csv.parse").attach();
+                    lesson::read(&files, expected)?
+                };
                 if rows == previous.lessons {
                     tx.execute(
                         "INSERT INTO receipts VALUES (?,?)",
@@ -129,7 +132,10 @@ impl Store {
                     params![id, serde_json::to_string(&order)?],
                 )?;
                 let snapshot = Snapshot::build(id, rows, order, date);
-                crate::queue::enqueue(&tx, &previous, &snapshot, date)?;
+                {
+                    let _span = crate::telemetry::child("notifications.enqueue").attach();
+                    crate::queue::enqueue(&tx, &previous, &snapshot, date)?;
+                }
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
                 tx.commit()?;

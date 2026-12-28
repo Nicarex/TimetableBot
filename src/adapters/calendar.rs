@@ -4,7 +4,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// The local publisher holds the registry and credentials outside the bot.
 pub(super) async fn links(root: &std::path::Path, platform: &str, id: &str) -> Result<Vec<String>> {
     let mut socket = tokio::net::UnixStream::connect(root.join("calendar.sock")).await?;
-    let request = serde_json::to_vec(&(platform, id))?;
+    let headers = crate::telemetry::headers();
+    let request = if headers.is_empty() {
+        serde_json::to_vec(&(platform, id))?
+    } else {
+        serde_json::to_vec(&(platform, id, headers))?
+    };
     socket.write_all(&request).await?;
     socket.shutdown().await?;
     let mut response = Vec::new();

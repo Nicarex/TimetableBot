@@ -24,6 +24,8 @@ impl Request {
         command: &str,
         text: &str,
     ) {
+        crate::telemetry::tag("platform", platform);
+        crate::telemetry::tag("command", command);
         // Keep individual lines below the container log limit, including JSON escapes.
         let mut parts = chunks(text, 512);
         if parts.is_empty() {

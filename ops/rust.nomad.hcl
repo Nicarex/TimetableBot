@@ -51,6 +51,7 @@ job "timebot-rust" {
       }
       env {
         TIMETABLE_HEALTH_PORT = "${NOMAD_PORT_ready}"
+        OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "http://127.0.0.1:4318/v1/traces"
       }
       service {
         name     = "timebot-rust"
@@ -70,7 +71,7 @@ job "timebot-rust" {
       }
       resources {
         cpu    = 2000
-        memory = 6144
+        memory = 4096
       }
       template {
         destination          = "secrets/bot.env"

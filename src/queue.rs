@@ -235,14 +235,22 @@ impl Database {
         let Some(job) = self.claim().await? else {
             return Ok(false);
         };
-        // No SQLite transaction or connection guard survives across this await.
-        let result = tokio::time::timeout(Duration::from_secs(30), send(&job))
-            .await
-            .unwrap_or(Outcome::Retry);
-        if !self.finish(job, result).await? {
-            tracing::warn!("Delivery lease expired or was cancelled");
-        }
-        Ok(true)
+        crate::telemetry::request("notification.deliver", async {
+            crate::telemetry::tag("platform", &job.platform);
+            // No SQLite transaction or connection guard survives across this await.
+            let result = tokio::time::timeout(Duration::from_secs(30), send(&job))
+                .await
+                .unwrap_or(Outcome::Retry);
+            if !matches!(result, Outcome::Delivered) {
+                crate::telemetry::failed();
+            }
+            if !self.finish(job, result).await? {
+                crate::telemetry::failed();
+                tracing::warn!("Delivery lease expired or was cancelled");
+            }
+            Ok(true)
+        })
+        .await
     }
 
     pub async fn drain<F>(&self, send: F) -> Result<()>

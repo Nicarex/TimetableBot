@@ -1,3 +1,4 @@
+use opentelemetry::trace::FutureExt;
 use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -29,8 +30,23 @@ impl Database {
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
         // Wait asynchronously before occupying a blocking thread.
-        let mut conn = self.0.clone().lock_owned().await;
-        spawn_blocking(move || operation(&mut conn)).await?
+        let mut conn = self
+            .0
+            .clone()
+            .lock_owned()
+            .with_context(crate::telemetry::child("sqlite.wait"))
+            .await;
+        let parent = crate::telemetry::current();
+        spawn_blocking(move || {
+            let _parent = parent.attach();
+            let _span = crate::telemetry::child("sqlite.execute").attach();
+            let result = operation(&mut conn);
+            if result.is_err() {
+                crate::telemetry::failed();
+            }
+            result
+        })
+        .await?
     }
 }
 

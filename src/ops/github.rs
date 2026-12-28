@@ -10,19 +10,22 @@ struct Client {
 
 impl Client {
     async fn api(&self, path: &str, data: Option<Value>) -> Result<Value> {
-        let url = format!("{API}{path}");
-        let req = match data {
-            None => self.http.get(url),
-            Some(body) if path.starts_with("refs/") => self.http.patch(url).json(&body),
-            Some(body) => self.http.post(url).json(&body),
-        };
-        Ok(req
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        crate::telemetry::request("github.api", async {
+            let url = format!("{API}{path}");
+            let req = match data {
+                None => self.http.get(url),
+                Some(body) if path.starts_with("refs/") => self.http.patch(url).json(&body),
+                Some(body) => self.http.post(url).json(&body),
+            };
+            Ok(req
+                .bearer_auth(&self.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?)
+        })
+        .await
     }
 }
 

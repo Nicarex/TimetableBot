@@ -6,6 +6,7 @@ use lettre::{
     transport::smtp::authentication::Credentials,
 };
 use mail_parser::{MessageParser, MimeHeaders};
+use opentelemetry::trace::FutureExt;
 use std::sync::LazyLock;
 use tokio::task::spawn_blocking;
 
@@ -56,10 +57,13 @@ impl Account {
         })
     }
     pub(super) async fn send(&self, to: &str, subject: &str, reply: Reply) -> Outcome {
+        let parent = crate::telemetry::current();
         let account = self.clone();
         let to = to.to_owned();
         let subject = subject.to_owned();
         spawn_blocking(move || -> Result<Outcome> {
+            let _parent = parent.attach();
+            let _span = crate::telemetry::child("smtp.send").attach();
             let message = Message::builder()
                 .from(account.user.parse()?)
                 .to(to.parse()?)
@@ -291,7 +295,7 @@ impl Bot {
     pub(super) async fn mailbox(&self) -> Result<()> {
         loop {
             if self.poll_mail().await.is_err() {
-                tracing::warn!("Mail poll failed")
+                crate::telemetry::poll_error("imap.poll")
             }
             sleep(Duration::from_secs(60)).await
         }
@@ -349,41 +353,55 @@ impl Bot {
                 None
             };
             for uid in ids {
-                let (s, raw) = spawn_blocking(move || -> Result<_> {
-                    let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
-                    let bytes = data.iter().find_map(|f| f.body()).map(<[u8]>::to_vec);
-                    Ok((session, bytes))
-                })
-                .await??;
-                session = s;
-                let Some(raw) = raw else {
-                    tracing::warn!(label, uid, "Missing message body");
-                    continue;
-                };
-                let result = if let Some(inbox) = &inbox {
-                    process_csv(&self.store, &self.mail.policy, &raw, (inbox.clone(), uid)).await
+                let name = if inbox.is_some() {
+                    "schedule.import"
                 } else {
-                    self.process_mail(label, &raw).await
+                    "email.request"
                 };
-                if result.is_err() {
-                    if inbox.is_some() {
-                        tracing::warn!(
-                            event = "schedule_import",
-                            platform = "email",
-                            uid,
-                            result = "failed",
-                            "Schedule import failed, message left unread"
-                        );
+                session = crate::telemetry::request(name, async {
+                    crate::telemetry::tag("platform", "email");
+                    let (s, raw) = spawn_blocking(move || -> Result<_> {
+                        let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
+                        let bytes = data.iter().find_map(|f| f.body()).map(<[u8]>::to_vec);
+                        Ok((session, bytes))
+                    })
+                    .with_context(crate::telemetry::child("imap.fetch"))
+                    .await??;
+                    session = s;
+                    let Some(raw) = raw else {
+                        tracing::warn!(label, uid, "Missing message body");
+                        crate::telemetry::failed();
+                        return Ok(session);
+                    };
+                    let result = if let Some(inbox) = &inbox {
+                        process_csv(&self.store, &self.mail.policy, &raw, (inbox.clone(), uid))
+                            .await
                     } else {
-                        tracing::warn!(label, uid, "Message left unread");
+                        self.process_mail(label, &raw).await
+                    };
+                    if result.is_err() {
+                        if inbox.is_some() {
+                            tracing::warn!(
+                                event = "schedule_import",
+                                platform = "email",
+                                uid,
+                                result = "failed",
+                                "Schedule import failed, message left unread"
+                            );
+                        } else {
+                            tracing::warn!(label, uid, "Message left unread");
+                        }
+                        crate::telemetry::failed();
+                        return Ok(session);
                     }
-                    continue;
-                }
-                session = spawn_blocking(move || -> Result<_> {
-                    session.uid_store(uid.to_string(), r"+FLAGS.SILENT (\Seen)")?;
-                    Ok(session)
+                    spawn_blocking(move || -> Result<_> {
+                        session.uid_store(uid.to_string(), r"+FLAGS.SILENT (\Seen)")?;
+                        Ok(session)
+                    })
+                    .with_context(crate::telemetry::child("imap.ack"))
+                    .await?
                 })
-                .await??;
+                .await?;
             }
         }
         spawn_blocking(move || session.logout()).await??;

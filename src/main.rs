@@ -8,6 +8,7 @@ mod ops;
 mod queue;
 mod schedule;
 mod store;
+mod telemetry;
 mod users;
 
 use std::process::ExitCode;
@@ -34,11 +35,31 @@ async fn main() -> Result<ExitCode> {
             "timetablebot={}",
             config.log_level
         )))
-        .with_writer(std::io::stderr)
+        .with_writer(telemetry::Log::default)
         .with_ansi(false)
         .init();
 
-    if let Err(err) = run(config).await {
+    let provider = telemetry::init().unwrap_or_else(|_| {
+        tracing::warn!("Tracing exporter unavailable");
+        None
+    });
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("serve") => run(config).await,
+        Some("ops")
+            if matches!(
+                std::env::args().nth(2).as_deref(),
+                Some("links" | "refresh")
+            ) =>
+        {
+            run(config).await
+        }
+        Some("ops") => telemetry::request("ops.request", run(config)).await,
+        _ => telemetry::request("cli.request", run(config)).await,
+    };
+    if let Some(provider) = provider {
+        let _ = tokio::task::spawn_blocking(move || provider.shutdown()).await;
+    }
+    if let Err(err) = result {
         error!(error = ?err, "{}", if std::env::args_os().len()==1 {"Storage check failed"} else {"Command failed"});
         return Ok(ExitCode::FAILURE);
     }

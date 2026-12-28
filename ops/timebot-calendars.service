@@ -7,4 +7,5 @@ Type=oneshot
 WorkingDirectory=/opt/nomad/timebot-rust
 UMask=0077
 Environment=NOMAD_ADDR=https://localhost:4646 NOMAD_CACERT=/opt/nomad/data/nomad-ca.pem NOMAD_CLIENT_CERT=/opt/nomad/data/cli.pem NOMAD_CLIENT_KEY=/opt/nomad/data/cli-key.pem
+Environment=OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces
 ExecStart=/opt/timebot/timetablebot ops refresh --publish

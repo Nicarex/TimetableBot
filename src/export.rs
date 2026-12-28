@@ -51,7 +51,10 @@ impl Store {
             !targets.is_empty(),
             "Нет сохраненных групп или преподавателей"
         );
+        let parent = crate::telemetry::current();
         spawn_blocking(move || {
+            let _context = parent.attach();
+            let _span = crate::telemetry::child("report.generate").attach();
             // Keep the permit until the blocking work ends, even if the caller disconnects.
             let _permit = permit;
             let dir = root.join("exports").join(snapshot.version.to_string());

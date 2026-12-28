@@ -8,7 +8,10 @@ if .file == "/timebot-logs/calendar.jsonl" || match(string!(.file), r'/bot\.stde
     .level = if item.level == "ERROR" { 3 } else if item.level == "WARN" { 4 } else if item.level == "INFO" { 6 } else { 7 }
     .timestamp = parse_timestamp(item.timestamp, format: "%+") ?? .timestamp
     fields = object!(item)
-    for_each(["event", "request_id", "platform", "user_id", "chat_id", "command", "message_text", "part", "parts", "duration_ms", "attempt", "result", "delivery_id", "schedule_version", "attachments", "rows", "changed", "label", "messages", "recipients", "calendars"]) -> |_index, key| {
+    if is_string(item.trace_id) && match(string!(item.trace_id), r'^[0-9a-f]{32}$') {
+      .jaeger_url = "http://127.0.0.1:16686/trace/" + string!(item.trace_id)
+    }
+    for_each(["trace_id", "span_id", "operation", "event", "request_id", "platform", "user_id", "chat_id", "command", "message_text", "part", "parts", "duration_ms", "attempt", "result", "delivery_id", "schedule_version", "attachments", "rows", "changed", "label", "messages", "recipients", "calendars"]) -> |_index, key| {
       value = get!(fields, [key])
       if is_boolean(value) {
         . = set!(., [key], to_string!(value))
