@@ -44,16 +44,38 @@ fn checked_json(cmd: &mut Command) -> Result<Value> {
 pub async fn run(args: &[String]) -> Result<()> {
     let root = Path::new(ROOT);
     match args {
+        [cmd] if cmd == "backup-local" => crate::telemetry::sync("backup.local", || {
+            let status = Command::new("/bin/bash")
+                .arg(root.join("ops/backup.sh"))
+                .status()?;
+            tracing::info!(
+                event = "backup",
+                success = status.success(),
+                "Local backup finished"
+            );
+            ensure!(status.success(), "local backup failed");
+            Ok(())
+        }),
         [cmd] if cmd == "agent" => match std::env::var("SSH_ORIGINAL_COMMAND").as_deref() {
-            Ok("snapshot") => backup::stream(&root.join("data").join(DB)),
-            Ok("status") => monitor::status().await,
+            Ok("snapshot") => crate::telemetry::sync("backup.stream", || {
+                backup::stream(&root.join("data").join(DB))
+            }),
+            Ok("status") => crate::telemetry::request("monitor.status", monitor::status()).await,
             _ => bail!("unsupported agent command"),
         },
-        [cmd, dir] if cmd == "backup" => backup::receive(Path::new(dir)),
-        [cmd, dir] if cmd == "monitor" => monitor::monitor(Path::new(dir)),
-        [cmd, file, dir] if cmd == "restore" => backup::restore(Path::new(file), Path::new(dir)),
+        [cmd, dir] if cmd == "backup" => {
+            crate::telemetry::sync("backup.receive", || backup::receive(Path::new(dir)))
+        }
+        [cmd, dir] if cmd == "monitor" => {
+            crate::telemetry::sync("monitor.check", || monitor::monitor(Path::new(dir)))
+        }
+        [cmd, file, dir] if cmd == "restore" => crate::telemetry::sync("backup.restore", || {
+            backup::restore(Path::new(file), Path::new(dir))
+        }),
         [cmd, base, rust, dir] if cmd == "rollback" => {
-            backup::rollback(Path::new(base), Path::new(rust), Path::new(dir))
+            crate::telemetry::sync("backup.rollback", || {
+                backup::rollback(Path::new(base), Path::new(rust), Path::new(dir))
+            })
         }
         [cmd] if cmd == "links" => calendar::run(root, true, true).await,
         [cmd] if cmd == "refresh" => calendar::run(root, false, false).await,
@@ -61,7 +83,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             calendar::run(root, false, true).await
         }
         _ => bail!(
-            "ops links | refresh [--publish] | agent | backup DIR | restore FILE NEW_DIR | monitor DIR | rollback BASELINE RUST_DB NEW_DIR"
+            "ops links | refresh [--publish] | agent | backup-local | backup DIR | restore FILE NEW_DIR | monitor DIR | rollback BASELINE RUST_DB NEW_DIR"
         ),
     }
 }

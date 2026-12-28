@@ -61,21 +61,42 @@ fn classify(status: u16, v: &Value) -> Outcome {
     }
 }
 
-async fn response(request: RequestBuilder) -> Result<Value, Outcome> {
-    async {
+async fn response(operation: &'static str, request: RequestBuilder) -> Result<Value, Outcome> {
+    crate::telemetry::request("http.request", async {
+        crate::telemetry::tag("operation", operation);
         let result = response_inner(request).await;
-        if result.is_err() {
-            crate::telemetry::failed();
+        if let Err(outcome) = &result {
+            crate::telemetry::tag(
+                "outcome",
+                match outcome {
+                    Outcome::Retry => "retry",
+                    Outcome::Limited(_) => "limited",
+                    Outcome::Rejected => "rejected",
+                    Outcome::Delivered => "delivered",
+                },
+            );
         }
         result
-    }
-    .with_context(crate::telemetry::child("http.request"))
+    })
     .await
 }
+
 async fn response_inner(request: RequestBuilder) -> Result<Value, Outcome> {
-    let r = request.send().await.map_err(|_| Outcome::Retry)?;
+    let r = request.send().await.map_err(|err| {
+        crate::telemetry::tag(
+            "error.type",
+            if err.is_timeout() {
+                "timeout"
+            } else if err.is_connect() {
+                "connect"
+            } else {
+                "transport"
+            },
+        );
+        Outcome::Retry
+    })?;
     let status = r.status().as_u16();
-    crate::telemetry::tag("http.status_code", &status.to_string());
+    crate::telemetry::number("http.status_code", status.into());
     let value = if status == 204 {
         Value::Null
     } else {
@@ -92,7 +113,9 @@ async fn response_inner(request: RequestBuilder) -> Result<Value, Outcome> {
 }
 
 async fn upload(path: &Path) -> Result<Part, Outcome> {
-    let bytes = tokio::fs::read(path).await.map_err(|_| Outcome::Retry)?;
+    let bytes = crate::telemetry::request("attachment.read", tokio::fs::read(path))
+        .await
+        .map_err(|_| Outcome::Retry)?;
     Ok(Part::bytes(bytes).file_name(path.file_name().unwrap().to_string_lossy().into_owned()))
 }
 
@@ -103,7 +126,7 @@ impl Bot {
             self.telegram
         ))
     }
-    async fn vk_api(&self, method: &str, mut params: Value) -> Result<Value, Outcome> {
+    async fn vk_api(&self, method: &'static str, mut params: Value) -> Result<Value, Outcome> {
         self.pacing
             .vk()
             .with_context(crate::telemetry::child("vk.rate_limit"))
@@ -111,6 +134,7 @@ impl Bot {
         params["v"] = json!("5.199");
         params["access_token"] = json!(self.vk);
         let res = response(
+            method,
             self.http
                 .post(format!("https://api.vk.com/method/{method}"))
                 .form(&params),
@@ -130,6 +154,7 @@ impl Bot {
             .filter(|s| s.starts_with("https://"))
             .ok_or(Outcome::Retry)?;
         let data = response(
+            "vk.upload",
             self.http
                 .post(url)
                 .multipart(Form::new().part("file", upload(path).await?)),
@@ -181,6 +206,7 @@ impl Bot {
                     .await;
                 if let Some(path) = file {
                     return response(
+                        "telegram.sendDocument",
                         self.tg("sendDocument").multipart(
                             Form::new()
                                 .text("chat_id", peer.to_owned())
@@ -193,7 +219,7 @@ impl Bot {
                 if let Some(keys) = menu {
                     body["reply_markup"] = json!({"resize_keyboard":true,"keyboard":keys.iter().map(|k|[k]).collect::<Vec<_>>()});
                 }
-                response(self.tg("sendMessage").json(&body)).await
+                response("telegram.sendMessage", self.tg("sendMessage").json(&body)).await
             }
             "vk_user" | "vk_chat" => {
                 let mut body = json!({"peer_id":peer,"random_id":0,"message":text});
@@ -216,6 +242,7 @@ impl Bot {
                 let body = json!({"content":text,"allowed_mentions":{"parse":[]}});
                 if let Some(path) = file {
                     response(
+                        "discord.attachment",
                         req.multipart(
                             Form::new()
                                 .text("payload_json", body.to_string())
@@ -224,14 +251,15 @@ impl Bot {
                     )
                     .await
                 } else {
-                    response(req.json(&body)).await
+                    response("discord.message", req.json(&body)).await
                 }
             }
             _ => Err(Outcome::Rejected),
         }
     }
 
-    async fn answer(&self, chat: Chat<'_>, hook: Option<String>) -> Result<()> {
+    async fn answer(&self, chat: Chat<'_>, hook: Option<String>, received: Instant) -> Result<()> {
+        crate::telemetry::number("dispatch.wait_ms", received.elapsed().as_millis() as i64);
         let result = self.send_reply(&chat, hook).await;
         chat.request.finish(
             chat.platform,
@@ -261,6 +289,8 @@ impl Bot {
                 }
             });
         let count = reply.parts.len();
+        crate::telemetry::number("reply.parts", count as i64);
+        crate::telemetry::number("reply.files", reply.files.len() as i64);
         for (i, (text, file)) in reply
             .parts
             .iter()
@@ -270,7 +300,18 @@ impl Bot {
         {
             let menu = if i + 1 == count { reply.menu } else { None };
             for attempt in 0..3 {
-                match self.send(chat.platform, &peer, text, file, menu).await {
+                let outcome = async {
+                    crate::telemetry::number("attempt", attempt + 1);
+                    crate::telemetry::number("part", i as i64 + 1);
+                    let result = self.send(chat.platform, &peer, text, file, menu).await;
+                    if !matches!(result, Outcome::Delivered) {
+                        crate::telemetry::failed();
+                    }
+                    result
+                }
+                .with_context(crate::telemetry::child("reply.attempt"))
+                .await;
+                match outcome {
                     Outcome::Delivered => break,
                     Outcome::Limited(s) if attempt < 2 => {
                         tracing::warn!(
@@ -280,7 +321,9 @@ impl Bot {
                             attempt = attempt + 1,
                             "Rate limited"
                         );
-                        sleep(Duration::from_secs(s.into())).await
+                        sleep(Duration::from_secs(s.into()))
+                            .with_context(crate::telemetry::child("reply.rate_limit_backoff"))
+                            .await
                     }
                     Outcome::Retry if attempt < 2 => {
                         tracing::warn!(
@@ -290,7 +333,9 @@ impl Bot {
                             attempt = attempt + 1,
                             "Retrying reply"
                         );
-                        sleep(Duration::from_secs(2)).await
+                        sleep(Duration::from_secs(2))
+                            .with_context(crate::telemetry::child("reply.retry_backoff"))
+                            .await
                     }
                     _ => anyhow::bail!("delivery failed"),
                 }
@@ -302,21 +347,34 @@ impl Bot {
     pub(super) async fn telegram(&self) -> Result<()> {
         let mut offset = 0;
         loop {
-            let result = response(
+            let started = std::time::SystemTime::now();
+            let result = response_inner(
                 self.tg("getUpdates")
                     .json(&json!({"offset":offset,"timeout":20,"allowed_updates":["message"]})),
             )
             .await;
             let Ok(data) = result else {
-                crate::telemetry::poll_error("telegram.poll");
+                crate::telemetry::poll_error("telegram.poll", started);
                 sleep(Duration::from_secs(5)).await;
                 continue;
             };
-            for update in data["result"].as_array().context("missing updates")? {
+            let updates = data["result"].as_array().ok_or_else(|| {
+                crate::telemetry::poll_error("telegram.poll", started);
+                anyhow::anyhow!("missing updates")
+            })?;
+            if !updates.is_empty() {
+                let _guard = crate::telemetry::elapsed("telegram.poll", started).attach();
+                crate::telemetry::number("updates", updates.len() as i64);
+            }
+            let received = Instant::now();
+            for update in updates {
                 if let Some(chat) = Chat::telegram(update)
-                    && crate::telemetry::request("telegram.request", self.answer(chat, None))
-                        .await
-                        .is_err()
+                    && crate::telemetry::request(
+                        "telegram.request",
+                        self.answer(chat, None, received),
+                    )
+                    .await
+                    .is_err()
                 {
                     tracing::warn!("Telegram reply failed")
                 }
@@ -328,34 +386,60 @@ impl Bot {
     pub(super) async fn vk(&self) -> Result<()> {
         loop {
             if self.vk_poll().await.is_err() {
-                crate::telemetry::poll_error("vk.poll");
+                tracing::warn!("VK reconnecting");
                 sleep(Duration::from_secs(5)).await
             }
         }
     }
     async fn vk_poll(&self) -> Result<()> {
-        let server = self
-            .vk_api("groups.getLongPollServer", json!({"group_id":self.group}))
-            .await
-            .map_err(|_| anyhow::anyhow!("VK server"))?;
+        let server = crate::telemetry::request("vk.connect", async {
+            let server = self
+                .vk_api("groups.getLongPollServer", json!({"group_id":self.group}))
+                .await
+                .map_err(|_| anyhow::anyhow!("VK server"))?;
+            ensure!(
+                server["server"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("https://"))
+            );
+            Ok::<_, anyhow::Error>(server)
+        })
+        .await?;
         let url = server["server"].as_str().context("server")?;
         ensure!(url.starts_with("https://"));
         let mut ts = server["ts"].clone();
         loop {
-            let data = response(
+            let started = std::time::SystemTime::now();
+            let data = response_inner(
                 self.http
                     .get(url)
                     .query(&json!({"act":"a_check","key":server["key"],"ts":ts,"wait":20})),
             )
             .await
-            .map_err(|_| anyhow::anyhow!("VK poll"))?;
+            .map_err(|_| {
+                crate::telemetry::poll_error("vk.poll", started);
+                anyhow::anyhow!("VK poll")
+            })?;
+            if data.get("failed").is_some()
+                || !data["updates"].is_array()
+                || data.get("ts").is_none()
+            {
+                crate::telemetry::poll_error("vk.poll", started);
+            } else if data["updates"].as_array().is_some_and(|v| !v.is_empty()) {
+                let _guard = crate::telemetry::elapsed("vk.poll", started).attach();
+                crate::telemetry::number(
+                    "updates",
+                    data["updates"].as_array().map_or(0, Vec::len) as i64,
+                );
+            }
             ts = data.get("ts").context("missing ts")?.clone();
             if data["failed"] == 1 {
                 continue;
             }
+            let received = Instant::now();
             for update in data["updates"].as_array().context("missing updates")? {
                 if let Some(chat) = Chat::vk(update, self.group)
-                    && crate::telemetry::request("vk.request", self.answer(chat, None))
+                    && crate::telemetry::request("vk.request", self.answer(chat, None, received))
                         .await
                         .is_err()
                 {
@@ -369,17 +453,39 @@ impl Bot {
         let mut shard = Shard::new(ShardId::ONE, self.discord.clone(), Intents::empty());
         let mut requests = tokio::task::JoinSet::new();
         while let Some(event) = shard.next_event(EventTypeFlags::INTERACTION_CREATE).await {
+            if event.is_err() {
+                crate::telemetry::poll_error("discord.gateway", std::time::SystemTime::now());
+            }
             let Ok(Event::InteractionCreate(event)) = event else {
                 continue;
             };
-            while requests.try_join_next().is_some() {}
+            let received = Instant::now();
+            let context = crate::telemetry::span("discord.request");
+            while let Some(result) = requests.try_join_next() {
+                if result.is_err() {
+                    crate::telemetry::poll_error("discord.task", std::time::SystemTime::now());
+                }
+            }
             if requests.len() >= 32 {
-                requests.join_next().await;
+                let waiting = context.clone();
+                async {
+                    let result = requests
+                        .join_next()
+                        .with_context(crate::telemetry::child("discord.wait"))
+                        .await;
+                    if matches!(result, Some(Err(_))) {
+                        crate::telemetry::poll_error("discord.task", std::time::SystemTime::now());
+                    }
+                }
+                .with_context(waiting)
+                .await;
             }
             let bot = self.clone();
             requests.spawn(
                 async move {
+                    crate::telemetry::tag("platform", "discord");
                     let Ok(data) = serde_json::to_value(&event.0) else {
+                        crate::telemetry::failed();
                         return;
                     };
                     if let Some(chat) = Chat::discord(&data) {
@@ -388,17 +494,17 @@ impl Bot {
                             event.id, event.token
                         );
                         let hook = format!("webhooks/{}/{}", event.application_id, event.token);
-                        if response(bot.http.post(url).json(&json!({"type":5})))
+                        if response("discord.ack", bot.http.post(url).json(&json!({"type":5})))
                             .await
                             .is_err()
-                            || bot.answer(chat, Some(hook)).await.is_err()
+                            || bot.answer(chat, Some(hook), received).await.is_err()
                         {
                             crate::telemetry::failed();
                             tracing::warn!("Discord reply failed")
                         }
                     }
                 }
-                .with_context(crate::telemetry::span("discord.request")),
+                .with_context(context),
             );
         }
         anyhow::bail!("gateway closed")
@@ -460,17 +566,17 @@ async fn local_http_handles_empty_ack_and_api_errors() -> Result<()> {
         .no_proxy()
         .timeout(Duration::from_secs(3))
         .build()?;
-    assert!(response(client.get(&url)).await.is_ok());
+    assert!(response("test", client.get(&url)).await.is_ok());
     assert!(matches!(
-        response(client.get(&url)).await,
+        response("test", client.get(&url)).await,
         Err(Outcome::Limited(15))
     ));
     assert!(matches!(
-        response(client.get(&url)).await,
+        response("test", client.get(&url)).await,
         Err(Outcome::Rejected)
     ));
     assert!(matches!(
-        response(client.get(&url)).await,
+        response("test", client.get(&url)).await,
         Err(Outcome::Retry)
     ));
     server.await??;

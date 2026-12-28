@@ -103,13 +103,21 @@ impl Store {
             .run(move |conn| {
                 let tx = conn.transaction()?;
                 let snapshot = active.load();
-                let _span = crate::telemetry::child("schedule.render").attach();
-                let reply = match command {
-                    Command::Subscribe(request) => {
-                        subscribe(&tx, &snapshot, &platform, &id, &request)?
-                    }
-                    _ => Some(handle(&tx, &snapshot, &platform, &id, command)?),
+                crate::telemetry::number("schedule_version", snapshot.version);
+                let operation = match &command {
+                    Command::Week(..) => "schedule.render",
+                    Command::Workload(..) => "workload.render",
+                    Command::Subscribe(_) => "subscriptions.add",
+                    Command::Clear => "subscriptions.clear",
+                    Command::Settings => "settings.read",
+                    _ => "settings.update",
                 };
+                let reply = crate::telemetry::sync(operation, || match command {
+                    Command::Subscribe(request) => {
+                        subscribe(&tx, &snapshot, &platform, &id, &request)
+                    }
+                    _ => handle(&tx, &snapshot, &platform, &id, command).map(Some),
+                })?;
                 tx.commit()?;
                 Ok(reply)
             })

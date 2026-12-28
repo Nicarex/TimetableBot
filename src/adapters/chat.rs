@@ -109,6 +109,7 @@ impl<'a> Chat<'a> {
     }
 
     pub async fn reply(&self, store: &Store, root: &std::path::Path) -> Result<Reply> {
+        let started = std::time::SystemTime::now();
         let is_discord = self.platform == "discord";
         let mut menu = MAIN;
         let name = self.text.trim().trim_start_matches('/').to_lowercase();
@@ -204,6 +205,7 @@ impl<'a> Chat<'a> {
             (true, Some(value)) => format!("{} {}", self.original, value),
             _ => self.original.to_owned(),
         };
+        drop(crate::telemetry::elapsed("command.parse", started));
         self.request.received(
             self.platform,
             &self.id,

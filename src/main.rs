@@ -44,7 +44,7 @@ async fn main() -> Result<ExitCode> {
         None
     });
     let result = match std::env::args().nth(1).as_deref() {
-        Some("serve") => run(config).await,
+        Some("serve") if std::env::args().len() == 2 => adapters::serve(config.data_dir).await,
         Some("ops")
             if matches!(
                 std::env::args().nth(2).as_deref(),
@@ -68,6 +68,16 @@ async fn main() -> Result<ExitCode> {
 
 async fn run(config: Config) -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first() {
+        // Never attach unrecognised argv or command parameters.
+        match cmd.as_str() {
+            "ops" | "compare-archive" | "shadow" | "migrate-users" | "announce" | "queue"
+            | "import" | "ical-batch" | "excel" | "ical" | "user" | "week" => {
+                telemetry::tag("command", cmd)
+            }
+            _ => {}
+        }
+    }
     match args.as_slice() {
         [cmd, rest @ ..] if cmd == "ops" => return ops::run(rest).await,
         [cmd, path, count] if cmd == "compare-archive" => {
@@ -105,7 +115,7 @@ async fn run(config: Config) -> Result<()> {
                 .await?;
             println!("recipients={count} applied={apply}");
         }
-        [cmd] if cmd == "serve" => adapters::serve(store, config.data_dir).await?,
+
         [] => info!(
             version = store.active.load().version,
             "Storage check passed"
@@ -222,6 +232,7 @@ async fn run(config: Config) -> Result<()> {
             let (date, next) = period_date(period, dates)?;
             let snapshot = store.active.load();
             ensure!(snapshot.version > 0, "no active schedule");
+            let _guard = telemetry::child("schedule.render").attach();
             println!("{}", snapshot.answer(kind, name, date, next, time));
         }
         _ => bail!(

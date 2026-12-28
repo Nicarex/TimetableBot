@@ -11,19 +11,23 @@ struct Client {
 impl Client {
     async fn api(&self, path: &str, data: Option<Value>) -> Result<Value> {
         crate::telemetry::request("github.api", async {
+            let operation = match (data.is_some(), path) {
+                (false, "ref/heads/main") => "read_ref",
+                (false, _) => "read_tree",
+                (true, "refs/heads/main") => "update_ref",
+                (true, "commits") => "commit",
+                _ => "create_tree",
+            };
+            crate::telemetry::tag("operation", operation);
             let url = format!("{API}{path}");
             let req = match data {
                 None => self.http.get(url),
                 Some(body) if path.starts_with("refs/") => self.http.patch(url).json(&body),
                 Some(body) => self.http.post(url).json(&body),
             };
-            Ok(req
-                .bearer_auth(&self.token)
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?)
+            let response = req.bearer_auth(&self.token).send().await?;
+            crate::telemetry::number("http.status_code", response.status().as_u16().into());
+            Ok(response.error_for_status()?.json().await?)
         })
         .await
     }
@@ -65,18 +69,20 @@ pub(super) async fn publish(
 ) -> Result<()> {
     let token = fs::read_to_string("/root/nomad-token")?;
     ensure!(!token.trim().is_empty());
-    let vars = checked_json(
-        Command::new("timeout")
-            .env("NOMAD_TOKEN", token.trim())
-            .args([
-                "10",
-                "nomad",
-                "var",
-                "get",
-                "-out=json",
-                "nomad/jobs/timebot",
-            ]),
-    )?;
+    let vars = crate::telemetry::sync("nomad.variables", || {
+        checked_json(
+            Command::new("timeout")
+                .env("NOMAD_TOKEN", token.trim())
+                .args([
+                    "10",
+                    "nomad",
+                    "var",
+                    "get",
+                    "-out=json",
+                    "nomad/jobs/timebot",
+                ]),
+        )
+    })?;
     let client = Client {
         token: vars["Items"]["github_token"]
             .as_str()

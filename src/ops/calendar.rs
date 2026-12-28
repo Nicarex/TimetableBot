@@ -258,7 +258,7 @@ async fn process(root: &Path, request: Option<(String, String)>, publish: bool) 
         .create(true)
         .append(true)
         .open(root.join("ops/calendar.lock"))?;
-    lock.lock()?;
+    crate::telemetry::sync("calendar.lock", || lock.lock())?;
     let journal = root.join("ops/calendar-pending.json");
     let mut reg = Connection::open_with_flags(
         root.join("source/calendars_list.db"),
@@ -273,15 +273,18 @@ async fn process(root: &Path, request: Option<(String, String)>, publish: bool) 
         ensure!(publish, "pending publication exists");
         let pending: Pending = serde_json::from_slice(&fs::read(&journal)?)?;
         github::publish(pending.0, &pending.3).await?;
-        finish(root, &mut reg, &pending)?;
+        crate::telemetry::sync("calendar.recover", || finish(root, &mut reg, &pending))?;
         fs::remove_file(&journal)?;
     }
     let (targets, pending) = {
         let mut db = reader(&root.join("data").join(DB))?;
         let tx = db.transaction()?;
-        let _span = crate::telemetry::child("calendar.prepare").attach();
-        prepare(root, &tx, &reg, request.as_ref())?
+        crate::telemetry::sync("calendar.prepare", || {
+            prepare(root, &tx, &reg, request.as_ref())
+        })?
     };
+    crate::telemetry::number("schedule_version", pending.0);
+    crate::telemetry::number("calendars", pending.3.len() as i64);
     if !links
         && fs::read_to_string(root.join("ops/calendar-version"))?.trim() == pending.0.to_string()
     {
@@ -292,7 +295,7 @@ async fn process(root: &Path, request: Option<(String, String)>, publish: bool) 
             atomic(&journal, &serde_json::to_vec(&pending)?)?;
             github::publish(pending.0, &pending.3).await?;
         }
-        finish(root, &mut reg, &pending)?;
+        crate::telemetry::sync("calendar.commit", || finish(root, &mut reg, &pending))?;
         if !pending.3.is_empty() {
             fs::remove_file(journal)?;
         }
@@ -316,27 +319,35 @@ async fn process(root: &Path, request: Option<(String, String)>, publish: bool) 
 }
 
 pub(super) async fn run(root: &Path, links: bool, publish: bool) -> Result<()> {
-    if publish && fs::read_to_string(root.join("ops/state"))?.trim() != "live" {
+    let started = std::time::SystemTime::now();
+    if publish
+        && fs::read_to_string(root.join("ops/state"))
+            .inspect_err(|_| crate::telemetry::poll_error("calendar.state", started))?
+            .trim()
+            != "live"
+    {
         return Ok(());
     }
-    let mut headers = std::collections::HashMap::new();
-    let request = if links {
-        let mut input = vec![];
-        io::stdin().take(4097).read_to_end(&mut input)?;
-        ensure!(input.len() <= 4096);
-        // Keep accepting requests from the previous bot during a rolling update.
-        Some(
+    let (request, headers) = if links {
+        let decode = || -> Result<_> {
+            let mut input = vec![];
+            io::stdin().take(4097).read_to_end(&mut input)?;
+            ensure!(input.len() <= 4096);
+            // Accept the two-field format during rolling upgrades.
             if let Ok((platform, id, carrier)) =
                 serde_json::from_slice::<(String, String, _)>(&input)
             {
-                headers = carrier;
-                (platform, id)
+                Ok((Some((platform, id)), carrier))
             } else {
-                serde_json::from_slice(&input)?
-            },
-        )
+                Ok((
+                    Some(serde_json::from_slice(&input)?),
+                    std::collections::HashMap::new(),
+                ))
+            }
+        };
+        decode().inspect_err(|_| crate::telemetry::poll_error("calendar.decode", started))?
     } else {
-        None
+        (None, std::collections::HashMap::new())
     };
     crate::telemetry::request(
         if links {

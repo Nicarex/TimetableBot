@@ -109,6 +109,8 @@ const MAX_ATTEMPTS: i64 = 5;
 pub struct Message {
     pub id: i64,
     pub attempt: i64,
+    version: i64,
+    due_at: i64,
     pub platform: String,
     pub recipient: String,
     pub body: String,
@@ -127,7 +129,7 @@ fn now() -> i64 {
 }
 
 const NEXT_MESSAGE: &str = "
-    SELECT d.id,d.attempts,u.platform,u.platform_id,d.body
+    SELECT d.id,d.attempts,u.platform,u.platform_id,d.body,d.version,d.due_at
     FROM channel_heads h JOIN deliveries d ON d.id=h.id
     JOIN users u ON u.id=d.user_id
     WHERE h.ready_at<=?
@@ -153,6 +155,7 @@ impl Database {
                     platform: r.get(2)?,
                     recipient: r.get(3)?,
                     body: r.get(4)?,
+                    version:r.get(5)?,due_at:r.get(6)?,
                 }),
             ).optional()?;
             if let Some(job) = &message {
@@ -232,24 +235,51 @@ impl Database {
     where
         F: AsyncFnOnce(&Message) -> Outcome,
     {
-        let Some(job) = self.claim().await? else {
+        let started = std::time::SystemTime::now();
+        let Some(job) = self
+            .claim()
+            .await
+            .inspect_err(|_| crate::telemetry::poll_error("notification.claim", started))?
+        else {
             return Ok(false);
         };
-        crate::telemetry::request("notification.deliver", async {
+        let claimed = std::time::SystemTime::now();
+        use opentelemetry::trace::{FutureExt, TraceContextExt};
+        async {
+            let claim = crate::telemetry::elapsed("notification.claim", started);
+            claim.span().end_with_timestamp(claimed);
+            crate::telemetry::number("schedule_version", job.version);
+            crate::telemetry::number("delivery_id", job.id);
+            crate::telemetry::number("attempt", job.attempt);
+            crate::telemetry::number("queue.overdue_ms", now().saturating_sub(job.due_at).max(0));
             crate::telemetry::tag("platform", &job.platform);
             // No SQLite transaction or connection guard survives across this await.
-            let result = tokio::time::timeout(Duration::from_secs(30), send(&job))
-                .await
-                .unwrap_or(Outcome::Retry);
+            let outcome = tokio::time::timeout(Duration::from_secs(30), send(&job)).await;
+            crate::telemetry::tag(
+                "result",
+                match outcome {
+                    Err(_) => "timeout",
+                    Ok(Outcome::Delivered) => "sent",
+                    Ok(Outcome::Retry) => "retry",
+                    Ok(Outcome::Limited(_)) => "limited",
+                    Ok(Outcome::Rejected) => "rejected",
+                },
+            );
+            let result = outcome.unwrap_or(Outcome::Retry);
             if !matches!(result, Outcome::Delivered) {
                 crate::telemetry::failed();
             }
-            if !self.finish(job, result).await? {
+            if !self
+                .finish(job, result)
+                .await
+                .inspect_err(|_| crate::telemetry::failed())?
+            {
                 crate::telemetry::failed();
                 tracing::warn!("Delivery lease expired or was cancelled");
             }
             Ok(true)
-        })
+        }
+        .with_context(crate::telemetry::elapsed("notification.deliver", started))
         .await
     }
 

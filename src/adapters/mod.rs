@@ -36,34 +36,35 @@ struct Bot {
     mail: mail::Account,
 }
 
-pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
-    let bot = std::sync::Arc::new(Bot {
-        pacing: Default::default(),
-        store,
-        root,
-        http: reqwest::Client::builder()
-            .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
-            .timeout(Duration::from_secs(35))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?,
-        telegram: setting("TELEGRAM_TOKEN")?,
-        vk: setting("VK_TOKEN")?,
-        group: setting("VK_GROUP_ID")?.parse()?,
-        discord: setting("DISCORD_TOKEN")?,
-        mail: mail::Account::load()?,
-    });
-    let startup = crate::telemetry::span("bot.startup");
-    let listener =
-        opentelemetry::trace::FutureExt::with_context(health::bind(&bot.store), startup.clone())
-            .await?;
-    {
-        let _guard = startup.attach();
+pub async fn serve(root: PathBuf) -> Result<()> {
+    let (bot, listener) = crate::telemetry::request("bot.startup", async {
+        tracing::info!("Opening local storage");
+        let store = Store::open(crate::Database::open(root.clone()).await?).await?;
+        let bot = std::sync::Arc::new(Bot {
+            pacing: Default::default(),
+            store,
+            root,
+            http: reqwest::Client::builder()
+                .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
+                .timeout(Duration::from_secs(35))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            telegram: setting("TELEGRAM_TOKEN")?,
+            vk: setting("VK_TOKEN")?,
+            group: setting("VK_GROUP_ID")?.parse()?,
+            discord: setting("DISCORD_TOKEN")?,
+            mail: mail::Account::load()?,
+        });
+        let listener = health::bind(&bot.store).await?;
+        crate::telemetry::number("schedule_version", bot.store.active.load().version);
         tracing::info!(
             event = "bot_started",
             schedule_version = bot.store.active.load().version,
             "Bot started"
         );
-    }
+        Ok::<_, anyhow::Error>((bot, listener))
+    })
+    .await?;
     // Transport errors may contain tokens or private message data.
     tokio::try_join!(
         health::listen(&bot.store, listener),
@@ -73,7 +74,10 @@ pub async fn serve(store: Store, root: PathBuf) -> Result<()> {
         bot.mailbox(),
         bot.deliver()
     )
-    .map_err(|_| anyhow::anyhow!("adapter stopped"))?;
+    .map_err(|_| {
+        crate::telemetry::poll_error("bot.stopped", std::time::SystemTime::now());
+        anyhow::anyhow!("adapter stopped")
+    })?;
     Ok(())
 }
 
@@ -182,15 +186,15 @@ impl Store {
             let text = match action {
                 Action::Text(s) => s,
                 Action::CalendarLinks => {
-                    let result = tokio::time::timeout(
-                        Duration::from_secs(60),
-                        crate::telemetry::request(
-                            "calendar.links",
+                    let result = crate::telemetry::request("calendar.links", async {
+                        tokio::time::timeout(
+                            Duration::from_secs(60),
                             calendar::links(root, platform, id),
-                        ),
-                    )
+                        )
+                        .await?
+                    })
                     .await;
-                    if let Ok(Ok(messages)) = result {
+                    if let Ok(messages) = result {
                         tracing::info!(
                             event = "calendar_links",
                             platform,
@@ -201,6 +205,7 @@ impl Store {
                         reply.parts.extend(messages);
                         continue;
                     }
+                    crate::telemetry::failed();
                     tracing::warn!(
                         event = "calendar_links",
                         platform,

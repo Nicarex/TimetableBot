@@ -12,16 +12,19 @@ pub struct Database(Arc<Mutex<Connection>>);
 
 impl Database {
     pub async fn open(directory: PathBuf) -> Result<Self> {
-        spawn_blocking(move || {
-            fs::create_dir_all(&directory).context("cannot create data directory")?;
-            let mut conn = Connection::open(directory.join("timetablebot.db"))
-                .context("cannot open timetablebot.db")?;
-            conn.busy_timeout(Duration::from_secs(5))?;
-            conn.pragma_update(None, "foreign_keys", true)?;
-            initialize(&mut conn)?;
-            Ok(Self(Arc::new(Mutex::new(conn))))
+        crate::telemetry::request("sqlite.open", async {
+            spawn_blocking(move || {
+                fs::create_dir_all(&directory).context("cannot create data directory")?;
+                let mut conn = Connection::open(directory.join("timetablebot.db"))
+                    .context("cannot open timetablebot.db")?;
+                conn.busy_timeout(Duration::from_secs(5))?;
+                conn.pragma_update(None, "foreign_keys", true)?;
+                initialize(&mut conn)?;
+                Ok(Self(Arc::new(Mutex::new(conn))))
+            })
+            .await?
         })
-        .await?
+        .await
     }
 
     pub async fn run<T, F>(&self, operation: F) -> Result<T>

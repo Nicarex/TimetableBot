@@ -57,6 +57,32 @@ pub fn tag(key: &'static str, value: &str) {
         .set_attribute(KeyValue::new(key, value.to_owned()));
 }
 
+pub fn number(key: &'static str, value: i64) {
+    current().span().set_attribute(KeyValue::new(key, value));
+}
+
+pub fn sync<T, E>(name: &'static str, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let _guard = child(name).attach();
+    let result = work();
+    if result.is_err() {
+        failed();
+    }
+    result
+}
+
+// Start only after we know there was work, preserving the actual elapsed time.
+// This avoids exporting ten empty delivery checks a second.
+pub fn elapsed(name: &'static str, start: std::time::SystemTime) -> Context {
+    let tracer = global::tracer("timetablebot");
+    let cx = current();
+    cx.with_span(
+        tracer
+            .span_builder(name)
+            .with_start_time(start)
+            .start_with_context(&tracer, &cx),
+    )
+}
+
 pub fn failed() {
     current()
         .span()
@@ -67,8 +93,19 @@ pub async fn request<T, E>(
     name: &'static str,
     future: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
+    // Dropping an in-flight future (e.g. timeout) must not report success.
+    struct Pending(Option<Context>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if let Some(cx) = self.0.take() {
+                cx.span().set_status(Status::error("cancelled"));
+            }
+        }
+    }
     async {
+        let mut pending = Pending(Some(current()));
         let result = future.await;
+        pending.0 = None;
         if result.is_err() {
             failed();
         }
@@ -128,12 +165,24 @@ pub fn extract(headers: &std::collections::HashMap<String, String>) -> Context {
 }
 
 /// Only report failures for background loops with no user request to trace.
-pub fn poll_error(name: &'static str) {
-    let _guard = span(name).attach();
+pub fn poll_error(name: &'static str, start: std::time::SystemTime) {
+    let _guard = elapsed(name, start).attach();
     failed();
     tracing::warn!(
         event = "poll_failed",
         operation = name,
         "Background request failed"
     );
+}
+
+pub async fn blocking<T: Send + 'static>(
+    name: &'static str,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let parent = current();
+    tokio::task::spawn_blocking(move || {
+        let _parent = parent.attach();
+        sync(name, work)
+    })
+    .await?
 }

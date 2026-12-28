@@ -6,7 +6,7 @@ use lettre::{
     transport::smtp::authentication::Credentials,
 };
 use mail_parser::{MessageParser, MimeHeaders};
-use opentelemetry::trace::FutureExt;
+
 use std::sync::LazyLock;
 use tokio::task::spawn_blocking;
 
@@ -57,13 +57,10 @@ impl Account {
         })
     }
     pub(super) async fn send(&self, to: &str, subject: &str, reply: Reply) -> Outcome {
-        let parent = crate::telemetry::current();
         let account = self.clone();
         let to = to.to_owned();
         let subject = subject.to_owned();
-        spawn_blocking(move || -> Result<Outcome> {
-            let _parent = parent.attach();
-            let _span = crate::telemetry::child("smtp.send").attach();
+        crate::telemetry::blocking("smtp.send", move || -> Result<Outcome> {
             let message = Message::builder()
                 .from(account.user.parse()?)
                 .to(to.parse()?)
@@ -91,15 +88,17 @@ impl Account {
                 }
                 message.multipart(mixed)?
             };
-            Ok(match account.smtp.send(&msg) {
+            let result = account.smtp.send(&msg);
+            if result.is_err() {
+                crate::telemetry::failed();
+            }
+            Ok(match result {
                 Ok(_) => Outcome::Delivered,
                 Err(e) if e.is_permanent() => Outcome::Rejected,
                 Err(_) => Outcome::Retry,
             })
         })
         .await
-        .ok()
-        .and_then(Result::ok)
         .unwrap_or(Outcome::Retry)
     }
 }
@@ -214,14 +213,19 @@ async fn import(
             "unexpected attachment"
         );
         let path = dir.path().join(format!("{n}.csv"));
-        tokio::fs::write(&path, part.contents()).await?;
+        crate::telemetry::request("csv.attachment", tokio::fs::write(&path, part.contents()))
+            .await?;
         files.push(path.to_str().context("invalid temp path")?.to_owned());
     }
     let attachments = files.len();
+    crate::telemetry::number("attachments", attachments as i64);
     let changed = store
         .import_snapshot(id.into(), rows, files, today(), Some(source))
         .await?;
     let snapshot = store.active.load();
+    crate::telemetry::number("schedule_version", snapshot.version);
+    crate::telemetry::number("rows", snapshot.lessons.len() as i64);
+    crate::telemetry::tag("changed", if changed { "true" } else { "false" });
     tracing::info!(
         event = "schedule_import",
         platform = "email",
@@ -294,8 +298,9 @@ impl Bot {
 
     pub(super) async fn mailbox(&self) -> Result<()> {
         loop {
+            let started = std::time::SystemTime::now();
             if self.poll_mail().await.is_err() {
-                crate::telemetry::poll_error("imap.poll")
+                crate::telemetry::poll_error("imap.poll", started)
             }
             sleep(Duration::from_secs(60)).await
         }
@@ -303,6 +308,7 @@ impl Bot {
 
     async fn poll_mail(&self) -> Result<()> {
         let account = self.mail.clone();
+        let started = std::time::SystemTime::now();
         let (session, validity) = spawn_blocking(move || -> Result<_> {
             let tls = native_tls::TlsConnector::new()?;
             let stream = std::net::TcpStream::connect((account.imap.as_str(), 993))?;
@@ -316,7 +322,11 @@ impl Bot {
             let validity = session.select("INBOX")?.uid_validity;
             Ok((session, validity))
         })
-        .await??;
+        .await?
+        .inspect_err(|_| crate::telemetry::poll_error("imap.connect", started))?;
+        if started.elapsed().is_ok_and(|d| d >= Duration::from_secs(5)) {
+            drop(crate::telemetry::elapsed("imap.connect", started));
+        }
         self.poll_inbox(session, validity).await
     }
 
@@ -326,6 +336,7 @@ impl Bot {
         validity: Option<u32>,
     ) -> Result<()> {
         for label in ["CSV files", "Settings", "Send"] {
+            let started = std::time::SystemTime::now();
             let (s, mut ids) = spawn_blocking(move || -> Result<_> {
                 let mut ids: Vec<_> = session
                     .uid_search(format!("UNSEEN X-GM-LABELS \"{label}\""))?
@@ -334,11 +345,12 @@ impl Bot {
                 ids.sort_unstable();
                 Ok((session, ids))
             })
-            .await??;
+            .await?
+            .inspect_err(|_| crate::telemetry::poll_error("imap.search", started))?;
             session = s;
             let inbox = if label == "CSV files" && !ids.is_empty() {
                 let Some(validity) = validity else {
-                    tracing::warn!("Skipping CSV without INBOX UIDVALIDITY");
+                    crate::telemetry::poll_error("imap.uid_validity", started);
                     continue;
                 };
                 let inbox = CsvInbox {
@@ -352,6 +364,11 @@ impl Bot {
             } else {
                 None
             };
+            if !ids.is_empty() {
+                let _guard = crate::telemetry::elapsed("imap.search", started).attach();
+                crate::telemetry::number("messages", ids.len() as i64);
+                crate::telemetry::tag("label", label);
+            }
             for uid in ids {
                 let name = if inbox.is_some() {
                     "schedule.import"
@@ -360,13 +377,13 @@ impl Bot {
                 };
                 session = crate::telemetry::request(name, async {
                     crate::telemetry::tag("platform", "email");
-                    let (s, raw) = spawn_blocking(move || -> Result<_> {
-                        let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
-                        let bytes = data.iter().find_map(|f| f.body()).map(<[u8]>::to_vec);
-                        Ok((session, bytes))
-                    })
-                    .with_context(crate::telemetry::child("imap.fetch"))
-                    .await??;
+                    let (s, raw) =
+                        crate::telemetry::blocking("imap.fetch", move || -> Result<_> {
+                            let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
+                            let bytes = data.iter().find_map(|f| f.body()).map(<[u8]>::to_vec);
+                            Ok((session, bytes))
+                        })
+                        .await?;
                     session = s;
                     let Some(raw) = raw else {
                         tracing::warn!(label, uid, "Missing message body");
@@ -394,17 +411,19 @@ impl Bot {
                         crate::telemetry::failed();
                         return Ok(session);
                     }
-                    spawn_blocking(move || -> Result<_> {
+                    crate::telemetry::blocking("imap.ack", move || -> Result<_> {
                         session.uid_store(uid.to_string(), r"+FLAGS.SILENT (\Seen)")?;
                         Ok(session)
                     })
-                    .with_context(crate::telemetry::child("imap.ack"))
-                    .await?
+                    .await
                 })
                 .await?;
             }
         }
-        spawn_blocking(move || session.logout()).await??;
+        let started = std::time::SystemTime::now();
+        spawn_blocking(move || session.logout())
+            .await?
+            .inspect_err(|_| crate::telemetry::poll_error("imap.logout", started))?;
         Ok(())
     }
 }

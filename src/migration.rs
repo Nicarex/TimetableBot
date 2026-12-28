@@ -134,7 +134,7 @@ fn apply(conn: &mut Connection, profiles: &Profiles) -> Result<bool> {
 }
 
 pub async fn migrate(root: PathBuf, path: PathBuf, write: bool) -> Result<()> {
-    let profiles = tokio::task::spawn_blocking(move || source(&path)).await??;
+    let profiles = crate::telemetry::blocking("migration.read", move || source(&path)).await?;
     let groups = profiles
         .values()
         .flat_map(|p| &p.subscriptions)
@@ -152,7 +152,7 @@ pub async fn migrate(root: PathBuf, path: PathBuf, write: bool) -> Result<()> {
             .run(move |conn| apply(conn, &profiles))
             .await?
     } else {
-        tokio::task::spawn_blocking(move || -> Result<bool> {
+        crate::telemetry::blocking("migration.check", move || -> Result<bool> {
             let target = root.join("timetablebot.db");
             if !target.try_exists()? {
                 return Ok(!profiles.is_empty());
@@ -162,7 +162,7 @@ pub async fn migrate(root: PathBuf, path: PathBuf, write: bool) -> Result<()> {
             crate::database::check_current(&tx)?;
             compatible(&tx, &profiles)
         })
-        .await??
+        .await?
     };
     let status = match (changed, write) {
         (false, _) => "unchanged",

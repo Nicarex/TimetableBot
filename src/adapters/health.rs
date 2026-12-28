@@ -22,6 +22,7 @@ async fn age(store: &Store) -> Result<i64> {
 }
 
 async fn respond(store: &Store, mut socket: TcpStream) -> Result<()> {
+    let started = std::time::SystemTime::now();
     let mut buffer = [0; 1024];
     let mut n = 0;
     while !buffer[..n].windows(4).any(|s| s == b"\r\n\r\n") {
@@ -34,7 +35,7 @@ async fn respond(store: &Store, mut socket: TcpStream) -> Result<()> {
     } else if let Ok(seconds) = age(store).await {
         ("200 OK", seconds.to_string())
     } else {
-        crate::telemetry::poll_error("health.ready");
+        crate::telemetry::poll_error("health.ready", started);
         ("503 Service Unavailable", String::new())
     };
     socket
@@ -65,7 +66,13 @@ pub(super) async fn listen(store: &Store, listener: Option<TcpListener>) -> Resu
     };
     loop {
         let (socket, _) = listener.accept().await?;
-        let _ = timeout(Duration::from_secs(2), respond(store, socket)).await;
+        let started = std::time::SystemTime::now();
+        if !matches!(
+            timeout(Duration::from_secs(2), respond(store, socket)).await,
+            Ok(Ok(()))
+        ) {
+            crate::telemetry::poll_error("health.connection", started);
+        }
     }
 }
 

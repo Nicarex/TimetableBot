@@ -216,3 +216,25 @@ OTLP/HTTP принимает запросы на http://127.0.0.1:4318/v1/traces
 или уберите переменную. При недоступности приёмника и переполнении
 ограниченной очереди возможна потеря трасс. Повторных отправок команд
 пользователей из-за этого не происходит.
+
+### Проверка трассировок
+
+В Jaeger для сервиса timetablebot проверьте операции по отдельности.
+
+| Операция | Что проверять |
+| --- | --- |
+| bot.startup | Открытие SQLite, восстановление снимка и проверку готовности |
+| telegram.request, vk.request, discord.request | dispatch.wait_ms, command.parse, reply.attempt, http.request, интервалы повторов |
+| email.request, schedule.import | imap.fetch, smtp.send или csv.parse, schedule.diff, notifications.enqueue, imap.ack |
+| notification.deliver | schedule_version, delivery_id, attempt, result и queue.overdue_ms |
+| calendar.lookup, calendar.refresh | calendar.lock, calendar.prepare, github.api, calendar.commit |
+| ops.request | Проверки мониторинга и резервные копии |
+
+Для существующей локальной службы timebot-backup.service со скриптом
+/opt/nomad/timebot-rust/ops/backup.sh установите новый бинарный файл и
+скопируйте timebot-backup-otel.conf в
+/etc/systemd/system/timebot-backup.service.d/otel.conf. После
+`systemctl daemon-reload` проверьте завершение службы, обе копии и
+операцию backup.local. Она измеряет запуск скрипта целиком, код завершения
+определяет результат. Таймер, права и скрипт остаются прежними. До возврата
+предыдущего бинарного файла удалите этот drop-in и перечитайте юниты.

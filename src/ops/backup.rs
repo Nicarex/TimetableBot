@@ -19,31 +19,35 @@ pub(super) fn ssh(seconds: &str) -> Command {
 }
 
 fn verify(path: &Path) -> Result<()> {
-    let db = reader(path)?;
-    crate::database::check_current(&db)?;
-    ensure!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok");
-    ensure!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
-    ensure!(db.prepare("SELECT 1 FROM versions v JOIN active a ON v.id=a.version WHERE v.row_count=(SELECT count(*) FROM lessons WHERE version=v.id)")?.exists([])?,"incomplete snapshot");
-    for table in [
-        "users",
-        "subscriptions",
-        "deliveries",
-        "receipts",
-        "channels",
-    ] {
-        db.prepare(&format!("SELECT 1 FROM {table} LIMIT 1"))?;
-    }
-    Ok(())
+    crate::telemetry::sync("backup.verify", || {
+        let db = reader(path)?;
+        crate::database::check_current(&db)?;
+        ensure!(db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok");
+        ensure!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        ensure!(db.prepare("SELECT 1 FROM versions v JOIN active a ON v.id=a.version WHERE v.row_count=(SELECT count(*) FROM lessons WHERE version=v.id)")?.exists([])?,"incomplete snapshot");
+        for table in [
+            "users",
+            "subscriptions",
+            "deliveries",
+            "receipts",
+            "channels",
+        ] {
+            db.prepare(&format!("SELECT 1 FROM {table} LIMIT 1"))?;
+        }
+        Ok(())
+    })
 }
 
 fn copy(src: &Path, dst: &Path) -> Result<()> {
-    fs::File::create_new(dst)?;
-    reader(src)?.backup(rusqlite::MAIN_DB, dst, rusqlite::backup::NO_PROGRESS)?;
-    let db = Connection::open(dst)?;
-    db.pragma_update(None, "journal_mode", "DELETE")?;
-    drop(db);
-    fs::File::open(dst)?.sync_all()?;
-    Ok(())
+    crate::telemetry::sync("sqlite.backup", || {
+        fs::File::create_new(dst)?;
+        reader(src)?.backup(rusqlite::MAIN_DB, dst, rusqlite::backup::NO_PROGRESS)?;
+        let db = Connection::open(dst)?;
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        drop(db);
+        fs::File::open(dst)?.sync_all()?;
+        Ok(())
+    })
 }
 
 pub(super) fn stream(src: &Path) -> Result<()> {
@@ -66,14 +70,17 @@ pub(super) fn private(dir: &Path) -> Result<()> {
 pub(super) fn receive(dir: &Path) -> Result<()> {
     private(dir)?;
     let tmp = NamedTempFile::new_in(dir)?;
-    ensure!(
-        ssh("900")
-            .arg("snapshot")
-            .stdout(tmp.reopen()?)
-            .status()?
-            .success(),
-        "snapshot failed"
-    );
+    crate::telemetry::sync("ssh.snapshot", || -> Result<()> {
+        ensure!(
+            ssh("900")
+                .arg("snapshot")
+                .stdout(tmp.reopen()?)
+                .status()?
+                .success(),
+            "snapshot failed"
+        );
+        Ok(())
+    })?;
     tmp.as_file().sync_all()?;
     verify(tmp.path())?;
     tmp.persist_noclobber(dir.join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ.db").to_string()))?;

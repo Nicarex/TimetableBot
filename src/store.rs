@@ -103,8 +103,7 @@ impl Store {
                     }
                 }
                 let (rows, order) = {
-                    let _span = crate::telemetry::child("csv.parse").attach();
-                    lesson::read(&files, expected)?
+                    crate::telemetry::sync("csv.parse",||lesson::read(&files, expected))?
                 };
                 if rows == previous.lessons {
                     tx.execute(
@@ -114,8 +113,10 @@ impl Store {
                     tx.commit()?;
                     return Ok(false);
                 }
-                let id = save(&tx, &rows)?;
+                let id = crate::telemetry::sync("schedule.save",||save(&tx,&rows))?;
+                crate::telemetry::number("schedule_version",id);
                 if previous.version != 0 {
+                    let _span = crate::telemetry::child("schedule.diff").attach();
                     let mut insert = tx.prepare("INSERT INTO schedule_changes VALUES (?,?,?,?)")?;
                     for Key(kind, name, week) in schedule::changes(&previous.lessons, &rows) {
                         insert.execute(params![id, kind.label(), name, week])?;
@@ -131,10 +132,9 @@ impl Store {
                     "INSERT INTO active_order VALUES(?,?)",
                     params![id, serde_json::to_string(&order)?],
                 )?;
-                let snapshot = Snapshot::build(id, rows, order, date);
+                let snapshot = {let _span = crate::telemetry::child("schedule.index").attach(); Snapshot::build(id, rows, order, date)};
                 {
-                    let _span = crate::telemetry::child("notifications.enqueue").attach();
-                    crate::queue::enqueue(&tx, &previous, &snapshot, date)?;
+                    crate::telemetry::sync("notifications.enqueue",||crate::queue::enqueue(&tx, &previous, &snapshot, date))?;
                 }
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;

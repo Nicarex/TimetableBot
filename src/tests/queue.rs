@@ -289,3 +289,105 @@ async fn announcement_preview_and_replay() -> Result<()> {
         })
         .await
 }
+
+// Isolate the process-global provider from tests running on other threads.
+#[tokio::test]
+async fn trace_lifecycle() -> Result<()> {
+    use crate::telemetry;
+    use opentelemetry::trace::Status;
+    use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+    use std::sync::Mutex;
+    if std::env::var_os("TIMETABLE_TRACE_CHILD").is_none() {
+        let run = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::queue::trace_lifecycle", "--nocapture"])
+            .env("TIMETABLE_TRACE_CHILD", "1")
+            .output()?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"));
+        return Ok(());
+    }
+    #[derive(Debug, Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<SpanData>>>);
+    impl SpanExporter for Capture {
+        async fn export(&self, batch: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
+            self.0.lock().unwrap().extend(batch);
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(capture.clone())
+        .build();
+    opentelemetry::global::set_tracer_provider(provider);
+    let f = setup(&["telegram"]).await?;
+    let db = &f.store.db;
+    capture.0.lock().unwrap().clear();
+    assert!(!db.dispatch_one(async |_| Delivered).await?);
+    assert!(capture.0.lock().unwrap().is_empty());
+    assert!(
+        telemetry::request("bad.import", f.import("sensitive-id", 7, &changed()))
+            .await
+            .is_err()
+    );
+    telemetry::request("schedule.import", f.import("sensitive-id", 6, &changed())).await?;
+    assert!(db.dispatch_one(async |_| Retry).await?);
+    let future = std::future::pending::<Result<()>>();
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(5),
+            telemetry::request("cancelled", future)
+        )
+        .await
+        .is_err()
+    );
+    let spans = capture.0.lock().unwrap();
+    let by_name = |name: &str| spans.iter().find(|s| s.name == name).unwrap();
+    let parent = by_name("schedule.import");
+    let enqueue = by_name("notifications.enqueue");
+    assert_eq!(
+        enqueue.span_context.trace_id(),
+        parent.span_context.trace_id()
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.name == "sqlite.execute"
+                && s.span_context.span_id() == enqueue.parent_span_id)
+    );
+    let delivery = by_name("notification.deliver");
+    assert_ne!(
+        delivery.span_context.trace_id(),
+        parent.span_context.trace_id()
+    );
+    assert_eq!(
+        by_name("notification.claim").parent_span_id,
+        delivery.span_context.span_id()
+    );
+    for name in [
+        "csv.parse",
+        "bad.import",
+        "notification.deliver",
+        "cancelled",
+    ] {
+        assert!(
+            matches!(by_name(name).status, Status::Error { .. }),
+            "{name}"
+        );
+    }
+    for key in [
+        "attempt",
+        "delivery_id",
+        "schedule_version",
+        "queue.overdue_ms",
+    ] {
+        assert!(delivery.attributes.iter().any(|a| a.key.as_str() == key));
+    }
+    for private in [NAME, GROUP, "sensitive-id", "Алгебра"] {
+        assert!(!format!("{spans:?}").contains(private));
+    }
+    Ok(())
+}

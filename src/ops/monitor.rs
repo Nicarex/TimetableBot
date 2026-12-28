@@ -3,14 +3,16 @@ use lettre::{Message, SmtpTransport, Transport, transport::smtp::authentication:
 use std::env::var;
 
 pub(super) async fn status() -> Result<()> {
-    let jobs = checked_json(Command::new("timeout").args([
-        "10",
-        "nomad",
-        "job",
-        "deployments",
-        "-json",
-        "timebot-rust",
-    ]))?;
+    let jobs = crate::telemetry::sync("nomad.deployments", || {
+        checked_json(Command::new("timeout").args([
+            "10",
+            "nomad",
+            "job",
+            "deployments",
+            "-json",
+            "timebot-rust",
+        ]))
+    })?;
     ensure!(jobs.is_array() || jobs.is_null());
     let failed: Vec<_> = jobs
         .as_array()
@@ -25,10 +27,12 @@ pub(super) async fn status() -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(4))
         .build()?;
-    if let Ok(response) = client.get("http://127.0.0.1:18447/ready").send().await
-        && response.status().is_success()
-        && let Ok(text) = response.text().await
-        && let Ok(age) = text.trim().parse::<u64>()
+    if let Ok(age) = crate::telemetry::request("monitor.ready", async {
+        let response = client.get("http://127.0.0.1:18447/ready").send().await?;
+        ensure!(response.status().is_success());
+        Ok::<_, anyhow::Error>(response.text().await?.trim().parse::<u64>()?)
+    })
+    .await
     {
         info["age"] = json!(age);
     }
@@ -101,7 +105,10 @@ pub(super) fn monitor(dir: &Path) -> Result<()> {
     } else {
         Value::Null
     };
-    let info = checked_json(backup::ssh("30").arg("status")).unwrap_or_default();
+    let info = crate::telemetry::sync("ssh.status", || {
+        checked_json(backup::ssh("30").arg("status"))
+    })
+    .unwrap_or_default();
     let mut latest = 0;
     for entry in fs::read_dir(dir)? {
         let file = entry?;
@@ -113,7 +120,7 @@ pub(super) fn monitor(dir: &Path) -> Result<()> {
     }
     let (state, messages) = evaluate(chrono::Utc::now().timestamp(), latest, &old, &info);
     if !messages.is_empty() {
-        notify(messages.join("\n"))?;
+        crate::telemetry::sync("smtp.notify", || notify(messages.join("\n")))?;
     }
     atomic(&path, &serde_json::to_vec(&state)?)
 }

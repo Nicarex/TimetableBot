@@ -4,9 +4,10 @@ pub(crate) mod ical;
 use crate::{lesson::Lesson, schedule::Kind, store::Store};
 use anyhow::{Result, ensure};
 use chrono::{Datelike, NaiveDate};
+use opentelemetry::trace::FutureExt;
 use std::{collections::HashMap, fs, io::Write, path::PathBuf};
 use tempfile::NamedTempFile;
-use tokio::{sync::Semaphore, task::spawn_blocking};
+use tokio::sync::Semaphore;
 
 static REPORTS: Semaphore = Semaphore::const_new(2);
 
@@ -29,7 +30,10 @@ impl Store {
         selection: Selection,
         report: Report,
     ) -> Result<Vec<PathBuf>> {
-        let permit = REPORTS.acquire().await?;
+        let permit = REPORTS
+            .acquire()
+            .with_context(crate::telemetry::child("report.wait"))
+            .await?;
         let active = self.active.clone();
         let (snapshot, targets) = match selection {
             Selection::Batch(targets) => (active.load_full(), targets),
@@ -51,10 +55,16 @@ impl Store {
             !targets.is_empty(),
             "Нет сохраненных групп или преподавателей"
         );
-        let parent = crate::telemetry::current();
-        spawn_blocking(move || {
-            let _context = parent.attach();
-            let _span = crate::telemetry::child("report.generate").attach();
+        crate::telemetry::blocking("report.generate", move || {
+            crate::telemetry::tag(
+                "format",
+                match report {
+                    Report::Excel(_) => "xlsx",
+                    Report::Calendar => "ics",
+                },
+            );
+            crate::telemetry::number("targets", targets.len() as i64);
+            crate::telemetry::number("schedule_version", snapshot.version);
             // Keep the permit until the blocking work ends, even if the caller disconnects.
             let _permit = permit;
             let dir = root.join("exports").join(snapshot.version.to_string());
@@ -109,9 +119,10 @@ impl Store {
                 !paths.is_empty(),
                 "Не найдено занятий за запрошенный период"
             );
+            crate::telemetry::number("files", paths.len() as i64);
             Ok(paths)
         })
-        .await?
+        .await
     }
 }
 
