@@ -71,6 +71,13 @@ fn initialize(conn: &mut Connection) -> Result<()> {
         tx.execute_batch(include_str!("queue.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
+    // Additive metadata for existing schema-4 installations.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS csv_inbox (
+            mailbox TEXT NOT NULL, validity INTEGER NOT NULL, uid INTEGER NOT NULL,
+            PRIMARY KEY (mailbox, validity)
+        )",
+    )?;
     tx.commit()?;
     Ok(())
 }

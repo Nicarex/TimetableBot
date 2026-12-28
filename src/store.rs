@@ -10,6 +10,25 @@ use crate::{
     schedule::{self, Key, Snapshot},
 };
 
+#[derive(Clone)]
+pub(crate) struct CsvInbox {
+    pub mailbox: String,
+    pub validity: u32,
+}
+
+impl CsvInbox {
+    pub async fn last_uid(self, db: &Database) -> Result<u32> {
+        db.run(move |conn| {
+            Ok(conn.query_row(
+                "SELECT coalesce(max(uid),0) FROM csv_inbox WHERE mailbox=? AND validity=?",
+                params![self.mailbox, self.validity],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+}
+
 pub struct Store {
     pub db: Database,
     pub active: Arc<ArcSwap<Snapshot>>,
@@ -41,7 +60,18 @@ impl Store {
         files: Vec<String>,
         date: chrono::NaiveDate,
     ) -> Result<bool> {
-        let expected = expected.into();
+        self.import_snapshot(message, expected.into(), files, date, None)
+            .await
+    }
+
+    pub(crate) async fn import_snapshot(
+        &self,
+        message: String,
+        expected: Option<usize>,
+        files: Vec<String>,
+        date: chrono::NaiveDate,
+        source: Option<(CsvInbox, u32)>,
+    ) -> Result<bool> {
         ensure!(!message.trim().is_empty(), "empty message ID");
         let active = self.active.clone();
         // Database::run serializes imports through publication, even on task cancellation.
@@ -58,6 +88,19 @@ impl Store {
                     .exists([&message])?
                 {
                     return Ok(false);
+                }
+                // Advance only for a new Message-ID. Validation failures roll back
+                // the cursor, while an identical full export still supersedes older mail.
+                if let Some((inbox, uid)) = source {
+                    let advanced = tx.execute(
+                        "INSERT INTO csv_inbox(mailbox,validity,uid) VALUES (?,?,?)
+                         ON CONFLICT(mailbox,validity) DO UPDATE SET uid=excluded.uid
+                         WHERE excluded.uid > csv_inbox.uid",
+                        params![inbox.mailbox, inbox.validity, uid],
+                    )?;
+                    if advanced == 0 {
+                        return Ok(false);
+                    }
                 }
                 let (rows, order) = lesson::read(&files, expected)?;
                 if rows == previous.lessons {

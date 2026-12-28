@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::CsvInbox;
 use lettre::{
     Message, SmtpTransport, Transport,
     message::{Attachment, MultiPart, SinglePart, header::ContentType},
@@ -168,7 +169,12 @@ fn body(message: &mail_parser::Message<'_>) -> String {
     message.body_text(0).unwrap_or_default().into_owned()
 }
 
-async fn import(store: &Store, msg: &mail_parser::Message<'_>, policy: &CsvPolicy) -> Result<()> {
+async fn import(
+    store: &Store,
+    msg: &mail_parser::Message<'_>,
+    policy: &CsvPolicy,
+    source: (CsvInbox, u32),
+) -> Result<()> {
     // The label is taken from UID SEARCH on Gmail, never from a MIME header.
     let rows = msg
         .header("X-Timetable-Rows")
@@ -208,7 +214,9 @@ async fn import(store: &Store, msg: &mail_parser::Message<'_>, policy: &CsvPolic
         files.push(path.to_str().context("invalid temp path")?.to_owned());
     }
     let attachments = files.len();
-    let changed = store.import_on(id.into(), rows, files, today()).await?;
+    let changed = store
+        .import_snapshot(id.into(), rows, files, today(), Some(source))
+        .await?;
     let snapshot = store.active.load();
     tracing::info!(
         event = "schedule_import",
@@ -229,23 +237,23 @@ fn address<'a>(msg: &'a mail_parser::Message<'_>) -> Result<&'a str> {
         .context("missing sender")
 }
 
+async fn process_csv(
+    store: &Store,
+    policy: &CsvPolicy,
+    raw: &[u8],
+    source: (CsvInbox, u32),
+) -> Result<()> {
+    let msg = MessageParser::default()
+        .parse(raw)
+        .context("invalid MIME")?;
+    import(store, &msg, policy, source).await
+}
+
 impl Bot {
     async fn process_mail(&self, label: &str, raw: &[u8]) -> Result<()> {
         let msg = MessageParser::default()
             .parse(raw)
             .context("invalid MIME")?;
-        if label == "CSV files" {
-            let result = import(&self.store, &msg, &self.mail.policy).await;
-            if result.is_err() {
-                tracing::warn!(
-                    event = "schedule_import",
-                    platform = "email",
-                    result = "failed",
-                    "Schedule import failed"
-                );
-            }
-            return result;
-        }
         let sender = address(&msg)?;
         if sender.eq_ignore_ascii_case(&self.mail.user) || msg.header("Auto-Submitted").is_some() {
             return Ok(());
@@ -291,7 +299,7 @@ impl Bot {
 
     async fn poll_mail(&self) -> Result<()> {
         let account = self.mail.clone();
-        let mut session = spawn_blocking(move || -> Result<_> {
+        let (session, validity) = spawn_blocking(move || -> Result<_> {
             let tls = native_tls::TlsConnector::new()?;
             let stream = std::net::TcpStream::connect((account.imap.as_str(), 993))?;
             stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -301,12 +309,20 @@ impl Bot {
             let mut session = client
                 .login(account.user, account.password)
                 .map_err(|(e, _)| e)?;
-            session.select("INBOX")?;
-            Ok(session)
+            let validity = session.select("INBOX")?.uid_validity;
+            Ok((session, validity))
         })
         .await??;
+        self.poll_inbox(session, validity).await
+    }
+
+    async fn poll_inbox<T: std::io::Read + std::io::Write + Send + 'static>(
+        &self,
+        mut session: imap::Session<T>,
+        validity: Option<u32>,
+    ) -> Result<()> {
         for label in ["CSV files", "Settings", "Send"] {
-            let (s, ids) = spawn_blocking(move || -> Result<_> {
+            let (s, mut ids) = spawn_blocking(move || -> Result<_> {
                 let mut ids: Vec<_> = session
                     .uid_search(format!("UNSEEN X-GM-LABELS \"{label}\""))?
                     .into_iter()
@@ -316,24 +332,50 @@ impl Bot {
             })
             .await??;
             session = s;
+            let inbox = if label == "CSV files" && !ids.is_empty() {
+                let Some(validity) = validity else {
+                    tracing::warn!("Skipping CSV without INBOX UIDVALIDITY");
+                    continue;
+                };
+                let inbox = CsvInbox {
+                    mailbox: format!("{}@{}", self.mail.user, self.mail.imap),
+                    validity,
+                };
+                let last = inbox.clone().last_uid(&self.store.db).await?;
+                // Include equality to acknowledge a commit interrupted before STORE.
+                ids.retain(|uid| *uid >= last);
+                Some(inbox)
+            } else {
+                None
+            };
             for uid in ids {
                 let (s, raw) = spawn_blocking(move || -> Result<_> {
                     let data = session.uid_fetch(uid.to_string(), "(BODY.PEEK[])")?;
-                    let bytes = data
-                        .iter()
-                        .next()
-                        .and_then(|f| f.body())
-                        .context("missing message")?
-                        .to_vec();
+                    let bytes = data.iter().find_map(|f| f.body()).map(<[u8]>::to_vec);
                     Ok((session, bytes))
                 })
                 .await??;
                 session = s;
-                if self.process_mail(label, &raw).await.is_err() {
-                    tracing::warn!(label, "Message left unread");
-                    // A later successful import must never be overwritten by a retry of an older version.
-                    if label == "CSV files" {
-                        break;
+                let Some(raw) = raw else {
+                    tracing::warn!(label, uid, "Missing message body");
+                    continue;
+                };
+                let result = if let Some(inbox) = &inbox {
+                    process_csv(&self.store, &self.mail.policy, &raw, (inbox.clone(), uid)).await
+                } else {
+                    self.process_mail(label, &raw).await
+                };
+                if result.is_err() {
+                    if inbox.is_some() {
+                        tracing::warn!(
+                            event = "schedule_import",
+                            platform = "email",
+                            uid,
+                            result = "failed",
+                            "Schedule import failed, message left unread"
+                        );
+                    } else {
+                        tracing::warn!(label, uid, "Message left unread");
                     }
                     continue;
                 }
@@ -352,6 +394,16 @@ impl Bot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(uid: u32) -> (CsvInbox, u32) {
+        (
+            CsvInbox {
+                mailbox: "fixture".into(),
+                validity: 1,
+            },
+            uid,
+        )
+    }
     #[test]
     fn mail_ignores_quoted_commands() {
         for quoted in [
@@ -394,24 +446,29 @@ mod tests {
         raw.extend_from_slice(b"--test--\r\n");
         let msg = MessageParser::default().parse(&raw).unwrap();
         assert!(
-            import(&store, &msg, &CsvPolicy::Sender("demo@example.org".into()))
-                .await
-                .is_err()
+            import(
+                &store,
+                &msg,
+                &CsvPolicy::Sender("demo@example.org".into()),
+                source(1)
+            )
+            .await
+            .is_err()
         );
         assert!(
-            import(&store, &msg, &CsvPolicy::GmailLabel(4))
+            import(&store, &msg, &CsvPolicy::GmailLabel(4), source(1))
                 .await
                 .is_err()
         );
         let bad = [b"X-Timetable-Rows: 17\r\n".as_slice(), &raw].concat();
         let incomplete = MessageParser::default().parse(&bad).unwrap();
         assert!(
-            import(&store, &incomplete, &CsvPolicy::GmailLabel(3))
+            import(&store, &incomplete, &CsvPolicy::GmailLabel(3), source(1))
                 .await
                 .is_err()
         );
         assert_eq!(store.active.load().version, 0);
-        import(&store, &msg, &CsvPolicy::GmailLabel(3)).await?;
+        import(&store, &msg, &CsvPolicy::GmailLabel(3), source(1)).await?;
         assert_eq!(store.active.load().lessons.len(), 18);
         Ok(())
     }
@@ -434,7 +491,7 @@ mod tests {
             );
             raw.extend_from_slice(b"\r\n--test--\r\n");
             let msg = MessageParser::default().parse(&raw).unwrap();
-            let res = import(&store, &msg, &CsvPolicy::Sender(sender.into())).await;
+            let res = import(&store, &msg, &CsvPolicy::Sender(sender.into()), source(1)).await;
             assert_eq!(res.is_ok(), ok, "{res:?}");
             assert_eq!(store.active.load().version, i64::from(ok));
         }
@@ -459,3 +516,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mail_tests.rs"]
+mod inbox_tests;
