@@ -204,12 +204,12 @@ Badger должен принадлежать UID/GID 10001. Хранение т�
    Проверьте `nomad job plan ops/jaeger.nomad.hcl` и запустите
    `nomad job run ops/jaeger.nomad.hcl`. Перед возвратом к резерву бота
    6144 МиБ остановите задание timebot-jaeger.
-4. Проверьте `curl -fsS http://127.0.0.1:16686/api/v3/services` на узле.
-   На рабочей машине откройте туннель
-   `ssh -N -L 16686:127.0.0.1:16686 nomad.shutdown.su`.
-   В браузере откройте http://127.0.0.1:16686 и выберите timetablebot.
-   Поиск Graylog — `service:timetablebot AND _exists_:trace_id`.
-   Поле jaeger_url работает с этим туннелем.
+4. Проверьте `curl -fsS http://nomad.shutdown.su:16686/api/v3/services`.
+   Откройте http://nomad.shutdown.su:16686 и выберите timetablebot.
+   Интерфейс и API чтения доступны на 0.0.0.0:16686 без авторизации и TLS.
+   Ограничьте входящий TCP/16686 доверенными адресами на сетевом экране.
+   В Graylog используйте `service:timetablebot AND _exists_:trace_id`.
+   Поле jaeger_url новых записей ведёт прямо к трассе.
 
 OTLP/HTTP принимает запросы на http://127.0.0.1:4318/v1/traces. Для
 отключения экспорта задайте пустой OTEL_EXPORTER_OTLP_TRACES_ENDPOINT

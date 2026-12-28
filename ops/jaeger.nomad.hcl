@@ -11,7 +11,6 @@ job "timebot-jaeger" {
       mode = "host"
       port "query" {
         static = 16686
-        host_network = "loopback"
       }
       port "otlp" {
         static = 4318
@@ -68,7 +67,7 @@ extensions:
     storage:
       traces: local
     http:
-      endpoint: 127.0.0.1:16686
+      endpoint: 0.0.0.0:16686
     grpc:
       endpoint: 127.0.0.1:16685
   jaeger_storage:

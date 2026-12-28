@@ -9,7 +9,7 @@ if .file == "/timebot-logs/calendar.jsonl" || match(string!(.file), r'/bot\.stde
     .timestamp = parse_timestamp(item.timestamp, format: "%+") ?? .timestamp
     fields = object!(item)
     if is_string(item.trace_id) && match(string!(item.trace_id), r'^[0-9a-f]{32}$') {
-      .jaeger_url = "http://127.0.0.1:16686/trace/" + string!(item.trace_id)
+      .jaeger_url = "http://nomad.shutdown.su:16686/trace/" + string!(item.trace_id)
     }
     for_each(["trace_id", "span_id", "operation", "event", "request_id", "platform", "user_id", "chat_id", "command", "message_text", "part", "parts", "duration_ms", "attempt", "result", "delivery_id", "schedule_version", "attachments", "rows", "changed", "label", "messages", "recipients", "calendars"]) -> |_index, key| {
       value = get!(fields, [key])
