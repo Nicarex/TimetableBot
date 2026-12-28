@@ -132,12 +132,12 @@ const NEXT_MESSAGE: &str = "
     SELECT d.id,d.attempts,u.platform,u.platform_id,d.body,d.version,d.due_at
     FROM channel_heads h JOIN deliveries d ON d.id=h.id
     JOIN users u ON u.id=d.user_id
-    WHERE h.ready_at<=?
+    WHERE h.ready_at<=?1 AND (?2 IS NULL OR d.channel=?2)
     ORDER BY h.ready_at,d.id LIMIT 1";
 
 impl Database {
-    pub async fn claim(&self) -> Result<Option<Message>> {
-        self.run(|conn| {
+    pub async fn claim(&self, channel: Option<&'static str>) -> Result<Option<Message>> {
+        self.run(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let at = now();
             tx.execute(
@@ -148,7 +148,7 @@ impl Database {
             )?;
             let message = tx.query_row(
                 NEXT_MESSAGE,
-                [at],
+                params![at, channel],
                 |r| Ok(Message {
                     id: r.get(0)?,
                     attempt: r.get::<_, i64>(1)? + 1,
@@ -235,9 +235,37 @@ impl Database {
     where
         F: AsyncFnOnce(&Message) -> Outcome,
     {
+        self.dispatch_for(None, send).await
+    }
+
+    // One in-flight delivery per channel. VK chats and direct messages share a quota.
+    pub async fn serve_notifications<F>(&self, send: F) -> Result<()>
+    where
+        F: AsyncFn(&Message) -> Outcome,
+    {
+        let worker = async |channel: &'static str| -> Result<()> {
+            loop {
+                if !self.dispatch_for(Some(channel), &send).await? {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        tokio::try_join!(
+            worker("email"),
+            worker("telegram"),
+            worker("vk"),
+            worker("discord")
+        )?;
+        Ok(())
+    }
+
+    async fn dispatch_for<F>(&self, channel: Option<&'static str>, send: F) -> Result<bool>
+    where
+        F: AsyncFnOnce(&Message) -> Outcome,
+    {
         let started = std::time::SystemTime::now();
         let Some(job) = self
-            .claim()
+            .claim(channel)
             .await
             .inspect_err(|_| crate::telemetry::poll_error("notification.claim", started))?
         else {

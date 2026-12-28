@@ -27,6 +27,41 @@ fn changed() -> String {
 }
 
 #[tokio::test]
+async fn blocked_smtp_does_not_hold_other_channels() -> Result<()> {
+    let f = setup(&["email"]).await?;
+    f.import("first", 6, &changed()).await?;
+    let db = &f.store.db;
+    let started = tokio::sync::Notify::new();
+    let serve = db.serve_notifications(async |job: &Message| {
+        if job.platform == "email" {
+            started.notify_one();
+            return std::future::pending().await;
+        }
+        Delivered
+    });
+    let check = async {
+        started.notified().await;
+        for platform in ["telegram", "vk_user", "vk_chat", "discord"] {
+            f.store.user(platform, "1", Subscribe(GROUP.into())).await?;
+        }
+        f.import("second", 6, SOURCE).await?;
+        loop {
+            let status = db.status().await?;
+            if status
+                == "discord done 2\nemail leased 1\nemail pending 1\ntelegram done 2\nvk done 4\n"
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = serve => panic!("workers stopped early: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), check) => result?,
+    }
+}
+
+#[tokio::test]
 async fn atomic_import_deduplicates_and_freezes_content() -> Result<()> {
     let f = setup(&["telegram", "discord"]).await?;
     f.store.user("discord", "1", Notifications(false)).await?;
@@ -72,23 +107,23 @@ async fn restart_after_interrupted_send_reclaims_only_unconfirmed_part() -> Resu
     f.import("change", 6, &changed()).await?;
     let db = &f.store.db;
     assert!(db.dispatch_one(async |_| Delivered).await?);
-    let abandoned = db.claim().await?.unwrap();
+    let abandoned = db.claim(None).await?.unwrap();
     assert!(abandoned.body.contains("Физика"));
     drop(f.store);
     let store = Store::open(Database::open(f.dir.path().into()).await?).await?;
     assert!(!store.import("change".into(), 6, vec![]).await?);
     let db = &store.db;
-    assert!(db.claim().await?.is_none());
+    assert!(db.claim(None).await?.is_none());
     sql(
         db,
         "UPDATE deliveries SET lease_until=0 WHERE state='leased'",
     )
     .await?;
-    let fresh = db.claim().await?.unwrap();
+    let fresh = db.claim(None).await?.unwrap();
     assert_eq!((fresh.id, fresh.attempt), (abandoned.id, 2));
     assert!(!db.finish(abandoned, Delivered).await?);
     assert!(db.finish(fresh, Delivered).await?);
-    assert!(db.claim().await?.is_none());
+    assert!(db.claim(None).await?.is_none());
     assert_eq!(db.status().await?, "telegram done 2\n");
     Ok(())
 }
@@ -99,7 +134,7 @@ async fn two_connections_and_opt_out_during_send() -> Result<()> {
     f.import("change", 6, &changed()).await?;
     let other = Database::open(f.dir.path().into()).await?;
     let db = &f.store.db;
-    let (a, b) = tokio::join!(db.claim(), other.claim());
+    let (a, b) = tokio::join!(db.claim(None), other.claim(None));
     let jobs: Vec<_> = [a?, b?].into_iter().flatten().collect();
     assert_eq!(jobs.len(), 1);
     sql(
@@ -118,7 +153,7 @@ async fn two_connections_and_opt_out_during_send() -> Result<()> {
     assert!(tokio::time::timeout(std::time::Duration::from_secs(3), dispatch).await??);
     assert_eq!(db.status().await?, "telegram cancelled 2\n");
     f.store.user("telegram", "1", Notifications(true)).await?;
-    assert!(db.claim().await?.is_none());
+    assert!(db.claim(None).await?.is_none());
     Ok(())
 }
 
@@ -127,20 +162,20 @@ async fn rate_limit_is_persistent_and_shared_only_within_vk() -> Result<()> {
     let f = setup(&["vk_chat", "vk_user", "discord"]).await?;
     f.import("change", 6, &changed()).await?;
     let db = &f.store.db;
-    let first = db.claim().await?.unwrap();
+    let first = db.claim(None).await?.unwrap();
     assert_eq!(first.platform, "vk_chat");
     db.finish(first, Limited(300)).await?;
     let other = Database::open(f.dir.path().into()).await?;
-    let discord = other.claim().await?.unwrap();
+    let discord = other.claim(None).await?.unwrap();
     assert_eq!(discord.platform, "discord");
     other.finish(discord, Rejected).await?;
-    assert!(other.claim().await?.is_none());
+    assert!(other.claim(None).await?.is_none());
     assert_eq!(
         db.status().await?,
         "discord cancelled 1\ndiscord failed 1\nvk pending 4\n"
     );
     sql(db, "UPDATE channels SET next_at=0").await?;
-    assert_eq!(db.claim().await?.unwrap().platform, "vk_user");
+    assert_eq!(db.claim(None).await?.unwrap().platform, "vk_user");
     Ok(())
 }
 
@@ -150,10 +185,10 @@ async fn retries_have_backoff_and_a_limit() -> Result<()> {
     f.import("change", 6, &changed()).await?;
     let db = &f.store.db;
     for attempt in 1..=5 {
-        let job = db.claim().await?.unwrap();
+        let job = db.claim(None).await?.unwrap();
         assert_eq!(job.attempt, attempt);
         assert!(db.finish(job, Retry).await?);
-        assert!(db.claim().await?.is_none());
+        assert!(db.claim(None).await?.is_none());
         sql(db, "UPDATE deliveries SET due_at=0").await?;
     }
     assert_eq!(
@@ -174,20 +209,20 @@ async fn email_batches_moves_and_cancellations_and_skips_distant_changes() -> Re
     let moved = distant.replace("7-02-2024;2;1", "13-02-2024;4;1");
     f.import("move", 6, &moved).await?;
     f.store.user("vk_user", "1", Clear).await?;
-    let email = db.claim().await?.unwrap();
+    let email = db.claim(None).await?.unwrap();
     assert_eq!(email.platform, "email");
     assert_eq!(email.body.matches("Изменения в расписании").count(), 4);
     assert!(email.body.contains("следующую неделю для группы А101</p>"));
     assert!(email.body.contains("<h2 "));
     db.finish(email, Delivered).await?;
-    assert!(db.claim().await?.is_none());
+    assert!(db.claim(None).await?.is_none());
     let cancelled = moved
         .lines()
         .filter(|l| !l.contains("12-02") && !l.contains("13-02"))
         .collect::<Vec<_>>()
         .join("\n");
     f.import("cancel", 4, &cancelled).await?;
-    let email = db.claim().await?.unwrap();
+    let email = db.claim(None).await?.unwrap();
     assert_eq!(
         email
             .body

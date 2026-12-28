@@ -91,41 +91,35 @@ pub async fn serve(root: PathBuf) -> Result<()> {
 
 impl Bot {
     async fn deliver(&self) -> Result<()> {
-        loop {
-            let sent = self
-                .store
-                .db
-                .dispatch_one(async |job| {
-                    if job.platform == "email" {
-                        return self
-                            .mail
-                            .send(
-                                &job.recipient,
-                                "Изменения в расписании",
-                                Reply {
-                                    parts: vec![job.body.clone()],
-                                    html: true,
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
+        self.store
+            .db
+            .serve_notifications(async |job| {
+                if job.platform == "email" {
+                    return self
+                        .mail
+                        .send(
+                            &job.recipient,
+                            "Изменения в расписании",
+                            Reply {
+                                parts: vec![job.body.clone()],
+                                html: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+                let Ok(peer) = peer_id(&job.platform, &job.recipient) else {
+                    return Outcome::Rejected;
+                };
+                for part in chunks(&job.body, limit(&job.platform)) {
+                    let result = self.send(&job.platform, &peer, part, None, None).await;
+                    if !matches!(result, Outcome::Delivered) {
+                        return result;
                     }
-                    let Ok(peer) = peer_id(&job.platform, &job.recipient) else {
-                        return Outcome::Rejected;
-                    };
-                    for part in chunks(&job.body, limit(&job.platform)) {
-                        let result = self.send(&job.platform, &peer, part, None, None).await;
-                        if !matches!(result, Outcome::Delivered) {
-                            return result;
-                        }
-                    }
-                    Outcome::Delivered
-                })
-                .await?;
-            if !sent {
-                sleep(Duration::from_millis(100)).await
-            }
-        }
+                }
+                Outcome::Delivered
+            })
+            .await
     }
 }
 
