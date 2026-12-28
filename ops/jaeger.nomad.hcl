@@ -35,7 +35,8 @@ job "timebot-jaeger" {
         memory = 2362
       }
       env {
-        GOMEMLIMIT = "1550MiB"
+        GOMEMLIMIT          = "1550MiB"
+        OTEL_TRACES_SAMPLER = "always_off"
       }
       service {
         name = "timebot-jaeger"
