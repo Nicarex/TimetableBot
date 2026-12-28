@@ -45,7 +45,7 @@ job "timebot-jaeger" {
         check {
           name = "query"
           type = "http"
-          path = "/api/services"
+          path = "/api/v3/services"
           interval = "15s"
           timeout = "4s"
         }

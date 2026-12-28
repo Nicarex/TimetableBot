@@ -204,7 +204,7 @@ Badger должен принадлежать UID/GID 10001. Хранение т�
    Проверьте `nomad job plan ops/jaeger.nomad.hcl` и запустите
    `nomad job run ops/jaeger.nomad.hcl`. Перед возвратом к резерву бота
    6144 МиБ остановите задание timebot-jaeger.
-4. Проверьте `curl -fsS http://127.0.0.1:16686/api/services` на узле.
+4. Проверьте `curl -fsS http://127.0.0.1:16686/api/v3/services` на узле.
    На рабочей машине откройте туннель
    `ssh -N -L 16686:127.0.0.1:16686 nomad.shutdown.su`.
    В браузере откройте http://127.0.0.1:16686 и выберите timetablebot.
