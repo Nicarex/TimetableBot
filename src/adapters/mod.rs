@@ -38,30 +38,38 @@ struct Bot {
 
 pub async fn serve(root: PathBuf) -> Result<()> {
     let (bot, listener) = crate::telemetry::request("bot.startup", async {
-        tracing::info!("Opening local storage");
-        let store = Store::open(crate::Database::open(root.clone()).await?).await?;
-        let bot = std::sync::Arc::new(Bot {
-            pacing: Default::default(),
-            store,
-            root,
-            http: reqwest::Client::builder()
-                .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
-                .timeout(Duration::from_secs(35))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            telegram: setting("TELEGRAM_TOKEN")?,
-            vk: setting("VK_TOKEN")?,
-            group: setting("VK_GROUP_ID")?.parse()?,
-            discord: setting("DISCORD_TOKEN")?,
-            mail: mail::Account::load()?,
+        crate::telemetry::measure("startup.log_open", || {
+            tracing::info!("Opening local storage")
         });
-        let listener = health::bind(&bot.store).await?;
+        let store = Store::open(crate::Database::open(root.clone()).await?).await?;
+        let bot = crate::telemetry::sync("adapters.configure", || -> Result<_> {
+            Ok(std::sync::Arc::new(Bot {
+                pacing: Default::default(),
+                store,
+                root,
+                http: crate::telemetry::sync("http.client", || {
+                    reqwest::Client::builder()
+                        .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
+                        .timeout(Duration::from_secs(35))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                })?,
+                telegram: setting("TELEGRAM_TOKEN")?,
+                vk: setting("VK_TOKEN")?,
+                group: setting("VK_GROUP_ID")?.parse()?,
+                discord: setting("DISCORD_TOKEN")?,
+                mail: crate::telemetry::sync("mail.configure", mail::Account::load)?,
+            }))
+        })?;
+        let listener = crate::telemetry::request("health.bind", health::bind(&bot.store)).await?;
         crate::telemetry::number("schedule_version", bot.store.active.load().version);
-        tracing::info!(
-            event = "bot_started",
-            schedule_version = bot.store.active.load().version,
-            "Bot started"
-        );
+        crate::telemetry::measure("startup.log_ready", || {
+            tracing::info!(
+                event = "bot_started",
+                schedule_version = bot.store.active.load().version,
+                "Bot started"
+            )
+        });
         Ok::<_, anyhow::Error>((bot, listener))
     })
     .await?;

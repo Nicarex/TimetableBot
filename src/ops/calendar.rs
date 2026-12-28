@@ -133,9 +133,12 @@ fn prepare(
     reg: &Connection,
     request: Option<&(String, String)>,
 ) -> Result<(Vec<Target>, Pending)> {
+    let read = crate::telemetry::child("calendar.version").attach();
     crate::database::check_current(db)?;
     let version: i64 = db.query_row("SELECT version FROM active", [], |row| row.get(0))?;
-    let mut registry = known(reg)?;
+    drop(read);
+    let mut registry = crate::telemetry::sync("calendar.registry_read", || known(reg))?;
+    let selection = crate::telemetry::child("calendar.select").attach();
     let mut selected = vec![];
     let mut targets = vec![];
     if let Some((platform, user)) = request {
@@ -163,9 +166,11 @@ fn prepare(
             }
         }
     }
+    drop(selection);
     let mut files = Files::new();
     if !selected.is_empty() {
-        let snapshot = crate::store::restore(db)?;
+        let snapshot = crate::telemetry::sync("schedule.restore", || crate::store::restore(db))?;
+        let _span = crate::telemetry::child("calendar.render_batch").attach();
         for (kind, name) in &selected {
             let rows: Vec<_> = snapshot
                 .lessons
@@ -253,53 +258,87 @@ fn finish(root: &Path, reg: &mut Connection, pending: &Pending) -> Result<()> {
 }
 
 async fn process(root: &Path, request: Option<(String, String)>, publish: bool) -> Result<()> {
-    let links = request.is_some();
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join("ops/calendar.lock"))?;
+    let lock = crate::telemetry::sync("calendar.lock_open", || {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("ops/calendar.lock"))
+    })?;
     crate::telemetry::sync("calendar.lock", || lock.lock())?;
+    let mut reg = crate::telemetry::sync("calendar.registry_open", || -> Result<_> {
+        let reg = Connection::open_with_flags(
+            root.join("source/calendars_list.db"),
+            if publish {
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+            } else {
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+            },
+        )?;
+        reg.pragma_update(None, "trusted_schema", false)?;
+
+        Ok(reg)
+    })?;
+    let result = process_locked(root, request, publish, &mut reg).await;
+    crate::telemetry::measure("calendar.close", || drop((reg, lock)));
+    result
+}
+
+async fn process_locked(
+    root: &Path,
+    request: Option<(String, String)>,
+    publish: bool,
+    reg: &mut Connection,
+) -> Result<()> {
+    let links = request.is_some();
     let journal = root.join("ops/calendar-pending.json");
-    let mut reg = Connection::open_with_flags(
-        root.join("source/calendars_list.db"),
-        if publish {
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-        } else {
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-        },
-    )?;
-    reg.pragma_update(None, "trusted_schema", false)?;
-    if journal.try_exists()? {
+    if crate::telemetry::sync("calendar.journal_check", || journal.try_exists())? {
         ensure!(publish, "pending publication exists");
-        let pending: Pending = serde_json::from_slice(&fs::read(&journal)?)?;
+        let pending: Pending =
+            crate::telemetry::sync("calendar.journal_read", || -> Result<Pending> {
+                Ok(serde_json::from_slice(&fs::read(&journal)?)?)
+            })?;
         github::publish(pending.0, &pending.3).await?;
-        crate::telemetry::sync("calendar.recover", || finish(root, &mut reg, &pending))?;
+        crate::telemetry::sync("calendar.recover", || finish(root, reg, &pending))?;
         fs::remove_file(&journal)?;
     }
     let (targets, pending) = {
-        let mut db = reader(&root.join("data").join(DB))?;
-        let tx = db.transaction()?;
-        crate::telemetry::sync("calendar.prepare", || {
-            prepare(root, &tx, &reg, request.as_ref())
-        })?
+        let mut db = crate::telemetry::sync("calendar.database_open", || {
+            reader(&root.join("data").join(DB))
+        })?;
+        let tx = crate::telemetry::sync("sqlite.begin", || db.transaction())?;
+        let result = crate::telemetry::sync("calendar.prepare", || {
+            prepare(root, &tx, reg, request.as_ref())
+        });
+        let close = crate::telemetry::child("calendar.database_close").attach();
+        drop(tx);
+        drop(db);
+        drop(close);
+        result?
     };
     crate::telemetry::number("schedule_version", pending.0);
     crate::telemetry::number("calendars", pending.3.len() as i64);
     if !links
-        && fs::read_to_string(root.join("ops/calendar-version"))?.trim() == pending.0.to_string()
+        && crate::telemetry::sync("calendar.checkpoint", || {
+            fs::read_to_string(root.join("ops/calendar-version"))
+        })?
+        .trim()
+            == pending.0.to_string()
     {
         return Ok(());
     }
     if publish && (!links || !pending.3.is_empty()) {
         if !pending.3.is_empty() {
-            atomic(&journal, &serde_json::to_vec(&pending)?)?;
+            crate::telemetry::sync("calendar.journal_write", || {
+                atomic(&journal, &serde_json::to_vec(&pending)?)
+            })?;
             github::publish(pending.0, &pending.3).await?;
         }
-        crate::telemetry::sync("calendar.commit", || finish(root, &mut reg, &pending))?;
+        crate::telemetry::sync("calendar.commit", || finish(root, reg, &pending))?;
         if !pending.3.is_empty() {
             fs::remove_file(journal)?;
         }
     }
+    let _output = crate::telemetry::child("calendar.output").attach();
     if links {
         let mut lines = vec![];
         for (kind, name) in targets {

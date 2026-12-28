@@ -55,7 +55,9 @@ pub(super) fn stream(src: &Path) -> Result<()> {
     let path = tmp.path().join(DB);
     copy(src, &path)?;
     verify(&path)?;
-    io::copy(&mut fs::File::open(path)?, &mut io::stdout().lock())?;
+    crate::telemetry::sync("backup.write", || {
+        io::copy(&mut fs::File::open(path)?, &mut io::stdout().lock())
+    })?;
     Ok(())
 }
 
@@ -81,7 +83,7 @@ pub(super) fn receive(dir: &Path) -> Result<()> {
         );
         Ok(())
     })?;
-    tmp.as_file().sync_all()?;
+    crate::telemetry::sync("backup.sync", || tmp.as_file().sync_all())?;
     verify(tmp.path())?;
     tmp.persist_noclobber(dir.join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ.db").to_string()))?;
     fs::File::open(dir)?.sync_all()?;

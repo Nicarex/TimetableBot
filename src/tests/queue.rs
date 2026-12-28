@@ -347,6 +347,21 @@ async fn trace_lifecycle() -> Result<()> {
     let spans = capture.0.lock().unwrap();
     let by_name = |name: &str| spans.iter().find(|s| s.name == name).unwrap();
     let parent = by_name("schedule.import");
+    for name in [
+        "tokio.dispatch",
+        "tokio.resume",
+        "sqlite.begin",
+        "sqlite.commit",
+        "csv.parse",
+        "schedule.compare",
+    ] {
+        assert!(
+            spans.iter().any(|s| s.name == name
+                && s.span_context.trace_id() == parent.span_context.trace_id()
+                && s.start_time <= s.end_time),
+            "missing import step {name}"
+        );
+    }
     let enqueue = by_name("notifications.enqueue");
     assert_eq!(
         enqueue.span_context.trace_id(),

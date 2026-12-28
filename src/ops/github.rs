@@ -25,9 +25,16 @@ impl Client {
                 Some(body) if path.starts_with("refs/") => self.http.patch(url).json(&body),
                 Some(body) => self.http.post(url).json(&body),
             };
-            let response = req.bearer_auth(&self.token).send().await?;
+            let response = crate::telemetry::request(
+                "http.send_and_wait",
+                req.bearer_auth(&self.token).send(),
+            )
+            .await?;
             crate::telemetry::number("http.status_code", response.status().as_u16().into());
-            Ok(response.error_for_status()?.json().await?)
+            Ok(
+                crate::telemetry::request("http.read_json", response.error_for_status()?.json())
+                    .await?,
+            )
         })
         .await
     }

@@ -61,6 +61,7 @@ impl Account {
         let to = to.to_owned();
         let subject = subject.to_owned();
         crate::telemetry::blocking("smtp.send", move || -> Result<Outcome> {
+            let compose = crate::telemetry::child("smtp.compose").attach();
             let message = Message::builder()
                 .from(account.user.parse()?)
                 .to(to.parse()?)
@@ -88,7 +89,8 @@ impl Account {
                 }
                 message.multipart(mixed)?
             };
-            let result = account.smtp.send(&msg);
+            drop(compose);
+            let result = crate::telemetry::sync("smtp.transfer", || account.smtp.send(&msg));
             if result.is_err() {
                 crate::telemetry::failed();
             }
@@ -204,7 +206,7 @@ async fn import(
         }
     }
     let id = msg.message_id().context("missing Message-ID")?;
-    let dir = tempfile::tempdir()?;
+    let dir = crate::telemetry::sync("csv.tempdir", tempfile::tempdir)?;
     let mut files = vec![];
     for (n, part) in msg.attachments().enumerate() {
         ensure!(
@@ -222,6 +224,7 @@ async fn import(
     let changed = store
         .import_snapshot(id.into(), rows, files, today(), Some(source))
         .await?;
+    crate::telemetry::measure("csv.cleanup", || drop(dir));
     let snapshot = store.active.load();
     crate::telemetry::number("schedule_version", snapshot.version);
     crate::telemetry::number("rows", snapshot.lessons.len() as i64);
@@ -251,23 +254,23 @@ async fn process_csv(
     raw: &[u8],
     source: (CsvInbox, u32),
 ) -> Result<()> {
-    let msg = MessageParser::default()
-        .parse(raw)
-        .context("invalid MIME")?;
+    let msg = crate::telemetry::sync("mail.parse", || {
+        MessageParser::default().parse(raw).context("invalid MIME")
+    })?;
     import(store, &msg, policy, source).await
 }
 
 impl Bot {
     async fn process_mail(&self, label: &str, raw: &[u8]) -> Result<()> {
-        let msg = MessageParser::default()
-            .parse(raw)
-            .context("invalid MIME")?;
+        let msg = crate::telemetry::sync("mail.parse", || {
+            MessageParser::default().parse(raw).context("invalid MIME")
+        })?;
         let sender = address(&msg)?;
         if sender.eq_ignore_ascii_case(&self.mail.user) || msg.header("Auto-Submitted").is_some() {
             return Ok(());
         }
-        let input = body(&msg);
-        let actions = actions(label, &input);
+        let input = crate::telemetry::measure("mail.body", || body(&msg));
+        let actions = crate::telemetry::measure("command.parse", || actions(label, &input));
         let request = logging::Request::new();
         let commands = actions
             .iter()

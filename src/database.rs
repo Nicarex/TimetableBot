@@ -3,7 +3,7 @@ use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
-use tokio::{sync::Mutex, task::spawn_blocking};
+use tokio::sync::Mutex;
 
 const APPLICATION_ID: i32 = 0x54544254; // TTBT
 const SCHEMA_VERSION: i32 = 4;
@@ -12,17 +12,19 @@ pub struct Database(Arc<Mutex<Connection>>);
 
 impl Database {
     pub async fn open(directory: PathBuf) -> Result<Self> {
-        crate::telemetry::request("sqlite.open", async {
-            spawn_blocking(move || {
-                fs::create_dir_all(&directory).context("cannot create data directory")?;
-                let mut conn = Connection::open(directory.join("timetablebot.db"))
-                    .context("cannot open timetablebot.db")?;
-                conn.busy_timeout(Duration::from_secs(5))?;
-                conn.pragma_update(None, "foreign_keys", true)?;
-                initialize(&mut conn)?;
-                Ok(Self(Arc::new(Mutex::new(conn))))
+        crate::telemetry::blocking("sqlite.open", move || {
+            crate::telemetry::sync("storage.directory", || fs::create_dir_all(&directory))
+                .context("cannot create data directory")?;
+            let mut conn = crate::telemetry::sync("sqlite.connect", || {
+                Connection::open(directory.join("timetablebot.db"))
             })
-            .await?
+            .context("cannot open timetablebot.db")?;
+            crate::telemetry::sync("sqlite.configure", || {
+                conn.busy_timeout(Duration::from_secs(5))?;
+                conn.pragma_update(None, "foreign_keys", true)
+            })?;
+            crate::telemetry::sync("sqlite.initialize", || initialize(&mut conn))?;
+            Ok(Self(Arc::new(Mutex::new(conn))))
         })
         .await
     }
@@ -39,17 +41,7 @@ impl Database {
             .lock_owned()
             .with_context(crate::telemetry::child("sqlite.wait"))
             .await;
-        let parent = crate::telemetry::current();
-        spawn_blocking(move || {
-            let _parent = parent.attach();
-            let _span = crate::telemetry::child("sqlite.execute").attach();
-            let result = operation(&mut conn);
-            if result.is_err() {
-                crate::telemetry::failed();
-            }
-            result
-        })
-        .await?
+        crate::telemetry::blocking("sqlite.execute", move || operation(&mut conn)).await
     }
 }
 

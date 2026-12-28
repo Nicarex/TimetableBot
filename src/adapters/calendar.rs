@@ -3,17 +3,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The local publisher holds the registry and credentials outside the bot.
 pub(super) async fn links(root: &std::path::Path, platform: &str, id: &str) -> Result<Vec<String>> {
-    let mut socket = tokio::net::UnixStream::connect(root.join("calendar.sock")).await?;
+    let mut socket = crate::telemetry::request(
+        "calendar.socket_connect",
+        tokio::net::UnixStream::connect(root.join("calendar.sock")),
+    )
+    .await?;
     let headers = crate::telemetry::headers();
     let request = if headers.is_empty() {
         serde_json::to_vec(&(platform, id))?
     } else {
         serde_json::to_vec(&(platform, id, headers))?
     };
-    socket.write_all(&request).await?;
-    socket.shutdown().await?;
+    crate::telemetry::request("calendar.socket_send", async {
+        socket.write_all(&request).await?;
+        socket.shutdown().await
+    })
+    .await?;
     let mut response = Vec::new();
-    socket.take(1024 * 1024).read_to_end(&mut response).await?;
+    crate::telemetry::request(
+        "calendar.socket_receive",
+        socket.take(1024 * 1024).read_to_end(&mut response),
+    )
+    .await?;
+    let _guard = crate::telemetry::child("calendar.format_links").attach();
     let lines: Vec<String> = serde_json::from_slice(&response)?;
     ensure!(!lines.is_empty());
     let mut messages = vec![String::new()];

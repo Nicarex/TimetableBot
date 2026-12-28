@@ -101,7 +101,7 @@ impl Store {
         let active = self.active.clone();
         self.db
             .run(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = crate::telemetry::sync("sqlite.begin", || conn.transaction())?;
                 let snapshot = active.load();
                 crate::telemetry::number("schedule_version", snapshot.version);
                 let operation = match &command {
@@ -118,7 +118,7 @@ impl Store {
                     }
                     _ => handle(&tx, &snapshot, &platform, &id, command).map(Some),
                 })?;
-                tx.commit()?;
+                crate::telemetry::sync("sqlite.commit", || tx.commit())?;
                 Ok(reply)
             })
             .await

@@ -169,7 +169,7 @@ impl Database {
                     params![at, job.id],
                 )?;
             }
-            tx.commit()?;
+            crate::telemetry::sync("sqlite.commit",||tx.commit())?;
             Ok(message)
         }).await
     }
@@ -202,7 +202,7 @@ impl Database {
                     params![at + i64::from(seconds.max(1)) * 1000, job.id],
                 )?;
             }
-            tx.commit()?;
+            crate::telemetry::sync("sqlite.commit", || tx.commit())?;
             if changed == 1 {
                 if state == "done" {
                     tracing::info!(
@@ -363,7 +363,7 @@ pub fn announce(
         AND platform!='discord' AND (?4='all' OR platform=?4 OR (?4='vk' AND platform IN ('vk_user','vk_chat')))",
         params![version,schedule::html(text),text,platform])?;
     if apply {
-        tx.commit()?;
+        crate::telemetry::sync("sqlite.commit", || tx.commit())?;
     }
     Ok(count)
 }

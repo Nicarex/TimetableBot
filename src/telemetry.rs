@@ -61,6 +61,12 @@ pub fn number(key: &'static str, value: i64) {
     current().span().set_attribute(KeyValue::new(key, value));
 }
 
+/// Measure an infallible synchronous operation without holding a guard over an await.
+pub fn measure<T>(name: &'static str, work: impl FnOnce() -> T) -> T {
+    let _guard = child(name).attach();
+    work()
+}
+
 pub fn sync<T, E>(name: &'static str, work: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let _guard = child(name).attach();
     let result = work();
@@ -180,9 +186,18 @@ pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let parent = current();
-    tokio::task::spawn_blocking(move || {
+    if !parent.span().span_context().is_valid() {
+        return tokio::task::spawn_blocking(work).await?;
+    }
+    let submitted = std::time::SystemTime::now();
+    let (result, finished) = tokio::task::spawn_blocking(move || {
         let _parent = parent.attach();
-        sync(name, work)
+        // Queueing and resuming can occur on different worker threads.
+        drop(elapsed("tokio.dispatch", submitted));
+        let result = sync(name, work);
+        (result, std::time::SystemTime::now())
     })
-    .await?
+    .await?;
+    drop(elapsed("tokio.resume", finished));
+    result
 }

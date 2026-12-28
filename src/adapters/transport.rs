@@ -82,25 +82,33 @@ async fn response(operation: &'static str, request: RequestBuilder) -> Result<Va
 }
 
 async fn response_inner(request: RequestBuilder) -> Result<Value, Outcome> {
-    let r = request.send().await.map_err(|err| {
-        crate::telemetry::tag(
-            "error.type",
-            if err.is_timeout() {
-                "timeout"
-            } else if err.is_connect() {
-                "connect"
-            } else {
-                "transport"
-            },
-        );
-        Outcome::Retry
-    })?;
+    let r = request
+        .send()
+        .with_context(crate::telemetry::child("http.send_and_wait"))
+        .await
+        .map_err(|err| {
+            crate::telemetry::tag(
+                "error.type",
+                if err.is_timeout() {
+                    "timeout"
+                } else if err.is_connect() {
+                    "connect"
+                } else {
+                    "transport"
+                },
+            );
+            Outcome::Retry
+        })?;
     let status = r.status().as_u16();
     crate::telemetry::number("http.status_code", status.into());
     let value = if status == 204 {
         Value::Null
     } else {
-        match r.json::<Value>().await {
+        match r
+            .json::<Value>()
+            .with_context(crate::telemetry::child("http.read_json"))
+            .await
+        {
             Ok(v) => v,
             Err(_) if status < 300 => return Err(Outcome::Retry),
             Err(_) => Value::Null,

@@ -26,6 +26,7 @@ impl Request {
     ) {
         crate::telemetry::tag("platform", platform);
         crate::telemetry::tag("command", command);
+        let _span = crate::telemetry::child("log.received").attach();
         // Keep individual lines below the container log limit, including JSON escapes.
         let mut parts = chunks(text, 512);
         if parts.is_empty() {
@@ -48,6 +49,7 @@ impl Request {
     }
 
     pub fn finish(&self, platform: &str, chat_id: &str, user_id: Option<&str>, success: bool) {
+        let _span = crate::telemetry::child("log.reply").attach();
         let duration_ms = self.started.elapsed().as_millis() as u64;
         if success {
             tracing::info!(

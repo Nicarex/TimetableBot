@@ -67,7 +67,7 @@ async fn main() -> Result<ExitCode> {
 }
 
 async fn run(config: Config) -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = telemetry::measure("cli.arguments", || std::env::args().skip(1).collect());
     if let Some(cmd) = args.first() {
         // Never attach unrecognised argv or command parameters.
         match cmd.as_str() {
@@ -81,7 +81,9 @@ async fn run(config: Config) -> Result<()> {
     match args.as_slice() {
         [cmd, rest @ ..] if cmd == "ops" => return ops::run(rest).await,
         [cmd, path, count] if cmd == "compare-archive" => {
-            return migration::archive(path, count.parse()?);
+            return telemetry::sync("archive.compare", || {
+                migration::archive(path, count.parse()?)
+            });
         }
         [cmd, path, options @ ..] if cmd == "migrate-users" => {
             ensure!(
@@ -99,14 +101,24 @@ async fn run(config: Config) -> Result<()> {
         }
         _ => {}
     }
-    info!(directory = ?config.data_dir, "Opening local storage");
+    telemetry::measure(
+        "cli.log_open",
+        || info!(directory = ?config.data_dir, "Opening local storage"),
+    );
     let db = Database::open(config.data_dir.clone()).await?;
     let store = Store::open(db).await?;
-    match args.as_slice() {
+    let result = execute(config, &store, &args).await;
+    // SQLite close and dropping a large in-memory snapshot can be expensive.
+    telemetry::measure("storage.close", || drop(store));
+    result
+}
+
+async fn execute(config: Config, store: &Store, args: &[String]) -> Result<()> {
+    match args {
         [cmd, platform, id, path, flags @ ..] if cmd == "announce" => {
             ensure!(flags.is_empty() || matches!(flags,[flag] if flag=="--apply"));
             let apply = !flags.is_empty();
-            let text = std::fs::read_to_string(path)?;
+            let text = telemetry::sync("announcement.read", || std::fs::read_to_string(path))?;
             let platform = platform.clone();
             let id = id.clone();
             let count = store
@@ -116,10 +128,12 @@ async fn run(config: Config) -> Result<()> {
             println!("recipients={count} applied={apply}");
         }
 
-        [] => info!(
-            version = store.active.load().version,
-            "Storage check passed"
-        ),
+        [] => telemetry::measure("cli.log_check", || {
+            info!(
+                version = store.active.load().version,
+                "Storage check passed"
+            )
+        }),
         [cmd, action] if cmd == "queue" && action == "status" => {
             print!("{}", store.db.status().await?)
         }
@@ -150,14 +164,18 @@ async fn run(config: Config) -> Result<()> {
             let changed = store
                 .import(message.clone(), count.parse()?, files.to_vec())
                 .await?;
-            info!(
-                changed,
-                version = store.active.load().version,
-                "Import complete"
-            );
+            telemetry::measure("cli.log_import", || {
+                info!(
+                    changed,
+                    version = store.active.load().version,
+                    "Import complete"
+                )
+            });
         }
         [cmd] if cmd == "ical-batch" => {
-            let input: Vec<(String, String)> = serde_json::from_reader(std::io::stdin().lock())?;
+            let input: Vec<(String, String)> = telemetry::sync("cli.read_batch", || {
+                serde_json::from_reader(std::io::stdin().lock())
+            })?;
             let targets = input
                 .into_iter()
                 .map(|(kind, name)| {
@@ -168,16 +186,21 @@ async fn run(config: Config) -> Result<()> {
             let paths = store
                 .export(config.data_dir, Selection::Batch(targets), Report::Calendar)
                 .await?;
-            println!("{}", serde_json::to_string(&paths)?);
+            telemetry::sync("cli.write_batch", || -> Result<()> {
+                println!("{}", serde_json::to_string(&paths)?);
+                Ok(())
+            })?;
         }
         [cmd, entity, name, options @ ..] if matches!(cmd.as_str(), "excel" | "ical") => {
             let selection = Selection::One(parse_kind(entity)?, name.clone());
             let paths = store
                 .export(config.data_dir, selection, parse_report(cmd, options)?)
                 .await?;
-            for path in paths {
-                println!("{}", path.display());
-            }
+            telemetry::measure("cli.write_files", || {
+                for path in paths {
+                    println!("{}", path.display());
+                }
+            });
         }
         [cmd, platform, id, action, options @ ..]
             if cmd == "user" && matches!(action.as_str(), "excel" | "ical") =>
@@ -186,9 +209,11 @@ async fn run(config: Config) -> Result<()> {
             let paths = store
                 .export(config.data_dir, selection, parse_report(action, options)?)
                 .await?;
-            for path in paths {
-                println!("{}", path.display());
-            }
+            telemetry::measure("cli.write_files", || {
+                for path in paths {
+                    println!("{}", path.display());
+                }
+            });
         }
         [cmd, platform, id, action, options @ ..] if cmd == "user" => {
             let command = match (action.as_str(), options) {
@@ -220,7 +245,7 @@ async fn run(config: Config) -> Result<()> {
                 ),
             };
             if let Some(reply) = store.user(platform, id, command).await? {
-                println!("{reply}");
+                telemetry::measure("cli.write_reply", || println!("{reply}"));
             }
         }
         [cmd, entity, name, period, options @ ..] if cmd == "week" => {

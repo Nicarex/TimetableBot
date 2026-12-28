@@ -36,7 +36,9 @@ pub struct Store {
 
 impl Store {
     pub async fn open(db: Database) -> Result<Self> {
-        let snapshot = db.run(|conn| restore(conn)).await?;
+        let snapshot = db
+            .run(|conn| crate::telemetry::sync("schedule.restore", || restore(conn)))
+            .await?;
         Ok(Self {
             db,
             active: Arc::new(ArcSwap::from_pointee(snapshot)),
@@ -77,7 +79,8 @@ impl Store {
         // Database::run serializes imports through publication, even on task cancellation.
         self.db
             .run(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let tx = crate::telemetry::sync("sqlite.begin",||conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
+                let check = crate::telemetry::child("import.check").attach();
                 let previous = active.load();
                 ensure!(
                     active_id(&tx)? == previous.version,
@@ -102,15 +105,20 @@ impl Store {
                         return Ok(false);
                     }
                 }
-                let (rows, order) = {
-                    crate::telemetry::sync("csv.parse",||lesson::read(&files, expected))?
+                drop(check);
+                let (rows, order) = match crate::telemetry::sync("csv.parse", || lesson::read(&files, expected)) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        crate::telemetry::measure("sqlite.rollback", || drop(tx));
+                        return Err(error);
+                    }
                 };
-                if rows == previous.lessons {
+                if crate::telemetry::measure("schedule.compare",||rows == previous.lessons) {
                     tx.execute(
                         "INSERT INTO receipts VALUES (?,?)",
                         params![message, previous.version],
                     )?;
-                    tx.commit()?;
+                    crate::telemetry::sync("sqlite.commit",||tx.commit())?;
                     return Ok(false);
                 }
                 let id = crate::telemetry::sync("schedule.save",||save(&tx,&rows))?;
@@ -122,6 +130,7 @@ impl Store {
                         insert.execute(params![id, kind.label(), name, week])?;
                     }
                 }
+                let order_span=crate::telemetry::child("schedule.order_save").attach();
                 // An additive table keeps schema 4 readable by earlier binaries.
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS active_order (
@@ -132,14 +141,18 @@ impl Store {
                     "INSERT INTO active_order VALUES(?,?)",
                     params![id, serde_json::to_string(&order)?],
                 )?;
+                drop(order_span);
                 let snapshot = {let _span = crate::telemetry::child("schedule.index").attach(); Snapshot::build(id, rows, order, date)};
                 {
                     crate::telemetry::sync("notifications.enqueue",||crate::queue::enqueue(&tx, &previous, &snapshot, date))?;
                 }
+                let publish = crate::telemetry::child("schedule.activate").attach();
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
-                tx.commit()?;
-                active.store(Arc::new(snapshot));
+                drop(publish);
+                crate::telemetry::sync("sqlite.commit",||tx.commit())?;
+                crate::telemetry::measure("schedule.publish",||active.store(Arc::new(snapshot)));
+                let _summary = crate::telemetry::child("notifications.summary").attach();
                 // Reporting must not turn a committed import into a failed one.
                 if let Ok(mut query) = conn.prepare(
                     "SELECT channel,count(*),count(DISTINCT user_id) FROM deliveries WHERE version=? GROUP BY channel"
@@ -189,6 +202,7 @@ fn active_id(conn: &Connection) -> Result<i64> {
 }
 
 pub(crate) fn restore(conn: &Connection) -> Result<Snapshot> {
+    let read = crate::telemetry::child("schedule.rows").attach();
     let id = active_id(conn)?;
     if id == 0 {
         return Ok(Snapshot::default());
@@ -220,6 +234,8 @@ pub(crate) fn restore(conn: &Connection) -> Result<Snapshot> {
         rows.len() == usize::try_from(expected)? && rows.is_sorted(),
         "invalid active snapshot"
     );
+    drop(read);
+    let ordering = crate::telemetry::child("schedule.order_load").attach();
     let saved: Option<String> = if conn.table_exists(None, "active_order")? {
         conn.query_row(
             "SELECT positions FROM active_order WHERE version=?",
@@ -244,5 +260,8 @@ pub(crate) fn restore(conn: &Connection) -> Result<Snapshot> {
     } else {
         (0..rows.len()).collect()
     };
-    Ok(Snapshot::build(id, rows, order, schedule::today()))
+    drop(ordering);
+    Ok(crate::telemetry::measure("schedule.index", || {
+        Snapshot::build(id, rows, order, schedule::today())
+    }))
 }

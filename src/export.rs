@@ -67,6 +67,7 @@ impl Store {
             crate::telemetry::number("schedule_version", snapshot.version);
             // Keep the permit until the blocking work ends, even if the caller disconnects.
             let _permit = permit;
+            let select = crate::telemetry::child("report.select_rows").attach();
             let dir = root.join("exports").join(snapshot.version.to_string());
             fs::create_dir_all(&dir)?;
             let mut paths = Vec::new();
@@ -90,6 +91,12 @@ impl Store {
                     }
                 }
             }
+            drop(select);
+            let render = crate::telemetry::child(match report {
+                Report::Excel(_) => "excel.write_batch",
+                Report::Calendar => "ical.write_batch",
+            })
+            .attach();
             for (kind, name) in &targets {
                 let kind = *kind;
                 let rows = &selected[&(kind, name.as_str())];
@@ -115,6 +122,7 @@ impl Store {
                 tmp.persist(&path)?;
                 paths.push(path);
             }
+            drop(render);
             ensure!(
                 !paths.is_empty(),
                 "Не найдено занятий за запрошенный период"
