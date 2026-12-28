@@ -1,11 +1,13 @@
 use super::*;
 use chat::Chat;
+use dispatch::Replies;
 use opentelemetry::trace::FutureExt;
 use reqwest::{
     RequestBuilder,
     multipart::{Form, Part},
 };
 use std::path::Path;
+use std::sync::Arc;
 use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt};
 
 use tokio::{
@@ -266,7 +268,7 @@ impl Bot {
         }
     }
 
-    async fn answer(&self, chat: Chat<'_>, hook: Option<String>, received: Instant) -> Result<()> {
+    async fn answer(&self, chat: Chat, hook: Option<String>, received: Instant) -> Result<()> {
         crate::telemetry::number("dispatch.wait_ms", received.elapsed().as_millis() as i64);
         let result = self.send_reply(&chat, hook).await;
         chat.request.finish(
@@ -278,7 +280,7 @@ impl Bot {
         result
     }
 
-    async fn send_reply(&self, chat: &Chat<'_>, hook: Option<String>) -> Result<()> {
+    async fn send_reply(&self, chat: &Chat, hook: Option<String>) -> Result<()> {
         let peer = hook.unwrap_or(peer_id(chat.platform, &chat.id)?);
         let reply = chat
             .reply(&self.store, &self.root)
@@ -352,9 +354,10 @@ impl Bot {
         Ok(())
     }
 
-    pub(super) async fn telegram(&self) -> Result<()> {
-        let mut offset = 0;
+    pub(super) async fn telegram(self: Arc<Self>) -> Result<()> {
+        let mut replies = Replies::new();
         loop {
+            let offset = replies.telegram_offset().await?;
             let started = std::time::SystemTime::now();
             let result = response_inner(
                 self.tg("getUpdates")
@@ -370,36 +373,43 @@ impl Bot {
                 crate::telemetry::poll_error("telegram.poll", started);
                 anyhow::anyhow!("missing updates")
             })?;
-            if !updates.is_empty() {
-                let _guard = crate::telemetry::elapsed("telegram.poll", started).attach();
-                crate::telemetry::number("updates", updates.len() as i64);
-            }
             let received = Instant::now();
+            let mut fresh = 0;
             for update in updates {
-                if let Some(chat) = Chat::telegram(update)
-                    && crate::telemetry::request(
-                        "telegram.request",
-                        self.answer(chat, None, received),
-                    )
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("Telegram reply failed")
+                let id = update["update_id"].as_i64().context("missing offset")?;
+                if !replies.fresh_telegram(id) {
+                    continue;
                 }
-                offset = update["update_id"].as_i64().context("missing offset")? + 1;
+                fresh += 1;
+                if let Some(chat) = Chat::telegram(update) {
+                    let bot = self.clone();
+                    replies
+                        .submit(
+                            (chat.platform, chat.id.clone()),
+                            Some(id),
+                            "telegram.request",
+                            async move { bot.answer(chat, None, received).await },
+                        )
+                        .await?;
+                }
+            }
+            if fresh > 0 {
+                let _guard = crate::telemetry::elapsed("telegram.poll", started).attach();
+                crate::telemetry::number("updates", fresh);
             }
         }
     }
 
-    pub(super) async fn vk(&self) -> Result<()> {
+    pub(super) async fn vk(self: Arc<Self>) -> Result<()> {
+        let mut replies = Replies::new();
         loop {
-            if self.vk_poll().await.is_err() {
+            if self.vk_poll(&mut replies).await.is_err() {
                 tracing::warn!("VK reconnecting");
                 sleep(Duration::from_secs(5)).await
             }
         }
     }
-    async fn vk_poll(&self) -> Result<()> {
+    async fn vk_poll(self: &Arc<Self>, replies: &mut Replies) -> Result<()> {
         let server = crate::telemetry::request("vk.connect", async {
             let server = self
                 .vk_api("groups.getLongPollServer", json!({"group_id":self.group}))
@@ -446,12 +456,16 @@ impl Bot {
             }
             let received = Instant::now();
             for update in data["updates"].as_array().context("missing updates")? {
-                if let Some(chat) = Chat::vk(update, self.group)
-                    && crate::telemetry::request("vk.request", self.answer(chat, None, received))
-                        .await
-                        .is_err()
-                {
-                    tracing::warn!("VK reply failed")
+                if let Some(chat) = Chat::vk(update, self.group) {
+                    let bot = self.clone();
+                    replies
+                        .submit(
+                            (chat.platform, chat.id.clone()),
+                            None,
+                            "vk.request",
+                            async move { bot.answer(chat, None, received).await },
+                        )
+                        .await?;
                 }
             }
         }

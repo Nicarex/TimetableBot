@@ -1,5 +1,6 @@
 mod calendar;
 mod chat;
+mod dispatch;
 mod health;
 mod logging;
 mod mail;
@@ -76,8 +77,8 @@ pub async fn serve(root: PathBuf) -> Result<()> {
     // Transport errors may contain tokens or private message data.
     tokio::try_join!(
         health::listen(&bot.store, listener),
-        bot.telegram(),
-        bot.vk(),
+        bot.clone().telegram(),
+        bot.clone().vk(),
         bot.clone().discord(),
         bot.mailbox(),
         bot.deliver()
