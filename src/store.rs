@@ -32,6 +32,7 @@ impl CsvInbox {
 pub struct Store {
     pub db: Database,
     pub active: Arc<ArcSwap<Snapshot>>,
+    imports: tokio::sync::Mutex<()>,
 }
 
 impl Store {
@@ -42,6 +43,7 @@ impl Store {
         Ok(Self {
             db,
             active: Arc::new(ArcSwap::from_pointee(snapshot)),
+            imports: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -75,21 +77,79 @@ impl Store {
         source: Option<(CsvInbox, u32)>,
     ) -> Result<bool> {
         ensure!(!message.trim().is_empty(), "empty message ID");
+        // Serialize only imports. Readers and subscription changes remain free
+        // to use the database throughout CSV validation and indexing.
+        let _import = self.imports.lock().await;
         let active = self.active.clone();
-        // Database::run serializes imports through publication, even on task cancellation.
-        self.db
+        let preflight_message = message.clone();
+        let preflight_source = source.clone();
+        let Some(previous) = self
+            .db
             .run(move |conn| {
-                let tx = crate::telemetry::sync("sqlite.begin",||conn.transaction_with_behavior(TransactionBehavior::Immediate))?;
-                let check = crate::telemetry::child("import.check").attach();
-                let previous = active.load();
+                // Load under the connection lock in case an earlier cancelled
+                // caller left a blocking commit/publication still in progress.
+                let previous = active.load_full();
                 ensure!(
-                    active_id(&tx)? == previous.version,
+                    active_id(conn)? == previous.version,
                     "storage changed externally, restart required"
                 );
-                if tx
-                    .prepare("SELECT 1 FROM receipts WHERE message_id=?")?
-                    .exists([&message])?
+                if recorded(conn, &preflight_message)? {
+                    return Ok(None);
+                }
+                if let Some((inbox, uid)) = preflight_source
+                    && conn
+                        .prepare(
+                            "SELECT 1 FROM csv_inbox WHERE mailbox=? AND validity=? AND uid>=?",
+                        )?
+                        .exists(params![inbox.mailbox, inbox.validity, uid])?
                 {
+                    return Ok(None);
+                }
+                Ok(Some(previous))
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let (previous, prepared) = crate::telemetry::blocking("schedule.prepare", move || {
+            let (rows, order) =
+                crate::telemetry::sync("csv.parse", || lesson::read(&files, expected))?;
+            if crate::telemetry::measure("schedule.compare", || rows == previous.lessons) {
+                return Ok((previous, None));
+            }
+            let changes = if previous.version == 0 {
+                Default::default()
+            } else {
+                crate::telemetry::measure("schedule.diff", || {
+                    schedule::changes(&previous.lessons, &rows)
+                })
+            };
+            let positions = serde_json::to_string(&order)?;
+            // SQLite assigns the actual version in save(), before enqueue.
+            let snapshot = crate::telemetry::measure("schedule.index", || {
+                Snapshot::build(0, rows, order, date)
+            });
+            let notices = crate::telemetry::measure("notifications.prepare", || {
+                crate::queue::Notices::prepare(&previous, &snapshot, &changes, date)
+            });
+            Ok((previous, Some((snapshot, positions, changes, notices))))
+        })
+        .await?;
+
+        let active = self.active.clone();
+        self.db
+            .run(move |conn| {
+                let tx = crate::telemetry::sync("sqlite.begin", || {
+                    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+                })?;
+                let check = crate::telemetry::child("import.check").attach();
+                ensure!(
+                    active_id(&tx)? == previous.version
+                        && active.load().version == previous.version,
+                    "storage changed externally, restart required"
+                );
+                if recorded(&tx, &message)? {
                     return Ok(false);
                 }
                 // Advance only for a new Message-ID. Validation failures roll back
@@ -106,31 +166,25 @@ impl Store {
                     }
                 }
                 drop(check);
-                let (rows, order) = match crate::telemetry::sync("csv.parse", || lesson::read(&files, expected)) {
-                    Ok(data) => data,
-                    Err(error) => {
-                        crate::telemetry::measure("sqlite.rollback", || drop(tx));
-                        return Err(error);
-                    }
-                };
-                if crate::telemetry::measure("schedule.compare",||rows == previous.lessons) {
+                let Some((mut snapshot, positions, changes, notices)) = prepared else {
                     tx.execute(
                         "INSERT INTO receipts VALUES (?,?)",
                         params![message, previous.version],
                     )?;
-                    crate::telemetry::sync("sqlite.commit",||tx.commit())?;
+                    crate::telemetry::sync("sqlite.commit", || tx.commit())?;
                     return Ok(false);
-                }
-                let id = crate::telemetry::sync("schedule.save",||save(&tx,&rows))?;
-                crate::telemetry::number("schedule_version",id);
-                if previous.version != 0 {
-                    let _span = crate::telemetry::child("schedule.diff").attach();
+                };
+                let id = crate::telemetry::sync("schedule.save", || save(&tx, &snapshot.lessons))?;
+                snapshot.version = id;
+                crate::telemetry::number("schedule_version", id);
+                if !changes.is_empty() {
+                    let _span = crate::telemetry::child("schedule.changes_save").attach();
                     let mut insert = tx.prepare("INSERT INTO schedule_changes VALUES (?,?,?,?)")?;
-                    for Key(kind, name, week) in schedule::changes(&previous.lessons, &rows) {
+                    for Key(kind, name, week) in changes {
                         insert.execute(params![id, kind.label(), name, week])?;
                     }
                 }
-                let order_span=crate::telemetry::child("schedule.order_save").attach();
+                let order_span = crate::telemetry::child("schedule.order_save").attach();
                 // An additive table keeps schema 4 readable by earlier binaries.
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS active_order (
@@ -139,32 +193,57 @@ impl Store {
                 )?;
                 tx.execute(
                     "INSERT INTO active_order VALUES(?,?)",
-                    params![id, serde_json::to_string(&order)?],
+                    params![id, positions],
                 )?;
                 drop(order_span);
-                let snapshot = {let _span = crate::telemetry::child("schedule.index").attach(); Snapshot::build(id, rows, order, date)};
-                {
-                    crate::telemetry::sync("notifications.enqueue",||crate::queue::enqueue(&tx, &previous, &snapshot, date))?;
-                }
+                crate::telemetry::sync("notifications.enqueue", || {
+                    crate::queue::enqueue(&tx, &notices, id, date)
+                })?;
                 let publish = crate::telemetry::child("schedule.activate").attach();
                 tx.execute("INSERT INTO receipts VALUES (?,?)", params![message, id])?;
                 tx.execute("INSERT OR REPLACE INTO active VALUES (1,?)", [id])?;
                 drop(publish);
-                crate::telemetry::sync("sqlite.commit",||tx.commit())?;
-                crate::telemetry::measure("schedule.publish",||active.store(Arc::new(snapshot)));
-                let _summary = crate::telemetry::child("notifications.summary").attach();
-                // Reporting must not turn a committed import into a failed one.
-                if let Ok(mut query) = conn.prepare(
-                    "SELECT channel,count(*),count(DISTINCT user_id) FROM deliveries WHERE version=? GROUP BY channel"
-                ) && let Ok(rows) = query.query_map([id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))) {
-                    for (platform, messages, recipients) in rows.flatten() {
-                        tracing::info!(event="notifications_queued", schedule_version=id, platform, messages, recipients, "Notifications queued");
-                    }
-                }
+                crate::telemetry::sync("sqlite.commit", || tx.commit())?;
+                crate::telemetry::measure("schedule.publish", || active.store(Arc::new(snapshot)));
+                log_summary(conn, id);
                 Ok(true)
             })
             .await
     }
+}
+
+fn log_summary(conn: &Connection, id: i64) {
+    let _summary = crate::telemetry::child("notifications.summary").attach();
+    // Reporting must not turn a committed import into a failed one.
+    let Ok(mut query) = conn.prepare(
+        "SELECT channel,count(*),count(DISTINCT user_id) FROM deliveries WHERE version=? GROUP BY channel",
+    ) else {
+        return;
+    };
+    if let Ok(rows) = query.query_map([id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    }) {
+        for (platform, messages, recipients) in rows.flatten() {
+            tracing::info!(
+                event = "notifications_queued",
+                schedule_version = id,
+                platform,
+                messages,
+                recipients,
+                "Notifications queued"
+            );
+        }
+    }
+}
+
+fn recorded(conn: &Connection, message: &str) -> Result<bool> {
+    Ok(conn
+        .prepare("SELECT 1 FROM receipts WHERE message_id=?")?
+        .exists([message])?)
 }
 
 fn save(conn: &Connection, rows: &[Lesson]) -> Result<i64> {
@@ -264,4 +343,45 @@ pub(crate) fn restore(conn: &Connection) -> Result<Snapshot> {
     Ok(crate::telemetry::measure("schedule.index", || {
         Snapshot::build(id, rows, order, schedule::today())
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_imports_compare_against_the_last_commit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(Database::open(dir.path().into()).await?).await?;
+        let csv = include_str!("../integration/lessons.csv");
+        let files = |name: &str, text: &str| -> Result<Vec<String>> {
+            let path = dir.path().join(name);
+            std::fs::write(&path, encoding_rs::WINDOWS_1251.encode(text).0)?;
+            Ok(vec![path.display().to_string()])
+        };
+        let original = files("first.csv", csv)?;
+        let changed = files("second.csv", &csv.replace("ауд. 21", "ауд. 22"))?;
+        let (one, two) = tokio::join!(
+            store.import("one".into(), 6, original),
+            store.import("two".into(), 6, changed)
+        );
+        assert!(one? && two?);
+        assert_eq!(store.active.load().version, 2);
+        // A replay must not require the original temporary attachments.
+        assert!(!store.import("one".into(), 6, vec![]).await?);
+        store
+            .db
+            .run(|conn| {
+                assert_eq!(active_id(conn)?, 2);
+                let count: i64 = conn.query_row(
+                    "SELECT count(*) FROM schedule_changes WHERE version=2",
+                    [],
+                    |row| row.get(0),
+                )?;
+                // One group and one teacher changed regardless of import order.
+                assert_eq!(count, 2);
+                Ok(())
+            })
+            .await
+    }
 }

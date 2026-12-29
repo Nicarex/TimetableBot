@@ -96,7 +96,12 @@ async fn atomic_import_deduplicates_and_freezes_content() -> Result<()> {
         "➡ Изменения в расписании на текущую неделю для группы А101"
     );
     assert!(parts[1].contains("Физика") && !parts[1].contains("09:00"));
-    assert!(!parts[3].contains("Физика"));
+    assert!(parts[1].contains("05.02.2024 · 1-я пара"));
+    assert!(parts[1].contains("Было: (ЛК) Алгебра"));
+    assert!(parts[1].contains("Стало: (ЛК) Физика"));
+    assert!(!parts[1].contains("Анализ"));
+    assert!(parts[3].contains("Было: (ЛК) Физика"));
+    assert!(parts[3].contains("Стало: (ЛК) Алгебра"));
     assert_eq!(db.status().await?, "telegram done 4\n");
     Ok(())
 }
@@ -214,6 +219,11 @@ async fn email_batches_moves_and_cancellations_and_skips_distant_changes() -> Re
     assert_eq!(email.body.matches("Изменения в расписании").count(), 4);
     assert!(email.body.contains("следующую неделю для группы А101</p>"));
     assert!(email.body.contains("<h2 "));
+    assert!(email.body.contains("07.02.2024 · 2-я пара · 10:45-12:15"));
+    assert!(email.body.contains("13.02.2024 · 4-я пара"));
+    assert!(email.body.contains("Отменено: (ПЗ) Пределы Анализ"));
+    assert!(email.body.contains("Добавлено: (ПЗ) Пределы Анализ"));
+    assert!(!email.body.contains("Алгебра"));
     db.finish(email, Delivered).await?;
     assert!(db.claim(None).await?.is_none());
     let cancelled = moved
@@ -223,13 +233,37 @@ async fn email_batches_moves_and_cancellations_and_skips_distant_changes() -> Re
         .join("\n");
     f.import("cancel", 4, &cancelled).await?;
     let email = db.claim(None).await?.unwrap();
-    assert_eq!(
-        email
-            .body
-            .matches("Не найдено занятий на следующую неделю")
-            .count(),
-        2
-    );
+    assert_eq!(email.body.matches("Отменено: ").count(), 4);
+    assert!(!email.body.contains("Добавлено: "));
+    assert!(!email.body.contains("Стало: "));
+    Ok(())
+}
+
+#[tokio::test]
+async fn notices_respect_slot_visibility_time_and_html_escaping() -> Result<()> {
+    let f = setup(&["email", "telegram"]).await?;
+    f.store.user("telegram", "1", LessonTime(false)).await?;
+    let db = &f.store.db;
+    // A subgroup ID change alone has no effect on the displayed group timetable.
+    let hidden = SOURCE.replace("2;2;Иванова", "2;3;Иванова");
+    assert!(f.import("hidden", 6, &hidden).await?);
+    assert_eq!(db.status().await?, "empty\n");
+    let changed = hidden.replace("ауд. 21", "ауд. <25 & 26>");
+    f.import("room", 6, &changed).await?;
+    assert_eq!(db.status().await?, "email pending 1\ntelegram pending 2\n");
+    while let Some(job) = db.claim(None).await? {
+        if job.platform == "email" {
+            assert!(job.body.contains("10:45-12:15"));
+            assert!(job.body.contains("ауд. &lt;25 &amp; 26&gt;"));
+            assert!(!job.body.contains("<25"));
+        } else if !job.body.contains("Изменения в расписании") {
+            assert!(!job.body.contains("10:45"));
+            assert!(job.body.contains("ауд. 21"));
+            assert!(job.body.contains("ауд. <25 & 26>"));
+            assert!(!job.body.contains("Алгебра"));
+        }
+        db.finish(job, Delivered).await?;
+    }
     Ok(())
 }
 
@@ -439,5 +473,22 @@ async fn trace_lifecycle() -> Result<()> {
     for private in [NAME, GROUP, "sensitive-id", "Алгебра"] {
         assert!(!format!("{spans:?}").contains(private));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_lecture_moved_to_sunday_is_one_change_per_slot() -> Result<()> {
+    let f = setup(&[]).await?;
+    f.store.user("discord", "1", Subscribe(NAME.into())).await?;
+    let moved = SOURCE.replace("5-02-2024;1;", "11-02-2024;6;");
+    f.import("sunday", 6, &moved).await?;
+    let db = &f.store.db;
+    assert_eq!(db.status().await?, "discord pending 2\n");
+    assert!(db.dispatch_one(async |_| Delivered).await?);
+    let body = db.claim(None).await?.unwrap().body;
+    assert_eq!(
+        body,
+        "Преподаватель Петров П.П.\n\n05.02.2024 · 1-я пара · 09:00-10:30\nОтменено: (ЛК) Алгебра ауд. 12 А101 гр. Б102 гр.\n\n11.02.2024 · 6-я пара · 18:05-19:35\nДобавлено: (ЛК) Алгебра ауд. 12 А101 гр. Б102 гр."
+    );
     Ok(())
 }

@@ -364,3 +364,5 @@ async fn source_order_breaks_ties_across_restarts() -> Result<()> {
 }
 
 mod exports;
+
+mod load;

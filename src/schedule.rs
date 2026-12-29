@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write,
     sync::{Arc, OnceLock},
 };
@@ -224,25 +224,83 @@ fn render<'a>(key: &Key, rows: impl Iterator<Item = &'a Lesson>, time: bool) -> 
             if time {
                 write!(out, "{interval} ").unwrap();
             }
-            write!(out, "({}) ", display(&first.kind)).unwrap();
-            if !first.topic.is_empty() {
-                write!(out, "{} ", first.topic).unwrap();
-            }
-            out.push_str(&first.subject);
-            if key.0 == Kind::Teacher {
-                out.push_str(&first.room);
-            }
-            let mut current = Some(first);
-            while let Some(row) = current {
-                match key.0 {
-                    Kind::Teacher => write!(out, " {} гр.", row.group).unwrap(),
-                    Kind::Group => write!(out, "{} {}", row.room, display(&row.teacher)).unwrap(),
-                }
-                current = rows.next_if(matches);
-            }
+            write_slot(
+                &mut out,
+                key.0,
+                first,
+                std::iter::from_fn(|| rows.next_if(matches)),
+            );
         }
     }
     out
+}
+
+// Compare exactly the visible lesson text, including shared lectures and subgroups.
+// Never parse rendered answers: a CSV field may itself contain a line break.
+fn write_slot<'a>(
+    out: &mut String,
+    kind: Kind,
+    first: &'a Lesson,
+    rest: impl Iterator<Item = &'a Lesson>,
+) {
+    write!(out, "({}) ", display(&first.kind)).unwrap();
+    if !first.topic.is_empty() {
+        write!(out, "{} ", first.topic).unwrap();
+    }
+    out.push_str(&first.subject);
+    if kind == Kind::Teacher {
+        out.push_str(&first.room);
+    }
+    for row in std::iter::once(first).chain(rest) {
+        match kind {
+            Kind::Teacher => write!(out, " {} гр.", row.group).unwrap(),
+            Kind::Group => write!(out, "{} {}", row.room, display(&row.teacher)).unwrap(),
+        }
+    }
+}
+
+impl Snapshot {
+    pub fn notification(&self, old: &Self, key: &Key, time: bool) -> Option<String> {
+        let mut slots = BTreeMap::new();
+        for (side, snapshot) in [old, self].into_iter().enumerate() {
+            let Some(week) = snapshot.weeks.get(key) else {
+                continue;
+            };
+            let lesson = |&i: &usize| &snapshot.lessons[i];
+            let slot = |i: &usize| (lesson(i).day, lesson(i).slot);
+            for indices in week.indices.chunk_by(|a, b| slot(a) == slot(b)) {
+                let mut text = String::new();
+                write_slot(
+                    &mut text,
+                    key.0,
+                    lesson(&indices[0]),
+                    indices[1..].iter().map(lesson),
+                );
+                slots.entry(slot(&indices[0])).or_insert([None, None])[side] = Some(text);
+            }
+        }
+        let mut out = String::new();
+        for ((day, slot), [before, after]) in slots {
+            if before == after {
+                continue;
+            }
+            if out.is_empty() {
+                out = header(key);
+            }
+            write!(out, "\n\n{} · {slot}-я пара", day.format("%d.%m.%Y")).unwrap();
+            if time {
+                write!(out, " · {}", TIMES[usize::from(slot) - 1]).unwrap();
+            }
+            match (before, after) {
+                (Some(a), Some(b)) => write!(out, "\nБыло: {a}\nСтало: {b}"),
+                (Some(a), None) => write!(out, "\nОтменено: {a}"),
+                (None, Some(b)) => write!(out, "\nДобавлено: {b}"),
+                _ => unreachable!(),
+            }
+            .unwrap();
+        }
+        (!out.is_empty()).then_some(out)
+    }
 }
 
 impl Snapshot {
@@ -301,6 +359,11 @@ pub fn html(text: &str) -> String {
             )
         } else if line.starts_with("Изменения в расписании ") {
             ("p", "")
+        } else if ["Было: ", "Стало: ", "Отменено: ", "Добавлено: "]
+            .iter()
+            .any(|label| line.starts_with(label))
+        {
+            ("div", "padding: 3px 10px; color: #2c3e50;")
         } else if DAYS.iter().any(|d| line.starts_with(d)) {
             (
                 "h3",

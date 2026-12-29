@@ -1,0 +1,19 @@
+[Unit]
+Description=Deploy a verified TimetableBot master release
+After=network-online.target nomad.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20min
+UMask=0077
+StateDirectory=timebot-deploy
+StateDirectoryMode=0700
+Environment=NOMAD_ADDR=https://127.0.0.1:4646 NOMAD_CACERT=/opt/nomad/data/nomad-ca.pem NOMAD_NAMESPACE=default
+Environment=NOMAD_TOKEN_FILE=/root/nomad-token
+EnvironmentFile=-/etc/timebot-deploy.env
+ExecStart=/usr/bin/python3 -I /opt/timebot/timebot-deploy.py --apply
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes

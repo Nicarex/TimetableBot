@@ -1,4 +1,8 @@
-use std::{fmt::Write, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Write,
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::{Days, NaiveDate, Utc};
@@ -6,15 +10,45 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::{
     database::Database,
-    schedule::{self, Kind, Snapshot},
+    schedule::{self, Key, Kind, Snapshot},
 };
+
+pub struct Notices(HashMap<(Key, bool), String>);
+
+impl Notices {
+    // Prepare both choices before BEGIN. A user can still change their
+    // preference or unsubscribe until the transaction selects recipients.
+    pub fn prepare(
+        old: &Snapshot,
+        new: &Snapshot,
+        changes: &BTreeSet<Key>,
+        date: NaiveDate,
+    ) -> Self {
+        let start = schedule::monday(date);
+        let mut texts = HashMap::new();
+        for key in changes {
+            if key.2 != start && key.2 != start + Days::new(7) {
+                continue;
+            }
+            for time in [false, true] {
+                if let Some(text) = new.notification(old, key, time) {
+                    texts.insert((Key(key.0, key.1.clone(), key.2), time), text);
+                }
+            }
+        }
+        Self(texts)
+    }
+}
 
 pub fn enqueue(
     tx: &Transaction<'_>,
-    old: &Snapshot,
-    new: &Snapshot,
+    notices: &Notices,
+    version: i64,
     date: NaiveDate,
 ) -> Result<()> {
+    if notices.0.is_empty() {
+        return Ok(());
+    }
     let monday = schedule::monday(date);
     let mut recipients = tx.prepare(
         "SELECT t.user_id,t.platform,t.lesson_time,c.entity,c.name,c.monday
@@ -22,7 +56,7 @@ pub fn enqueue(
          WHERE c.version=? AND c.monday IN (?,?)
          ORDER BY t.user_id,c.entity DESC,c.monday,c.name",
     )?;
-    let mut rows = recipients.query(params![new.version, monday, monday + Days::new(7)])?;
+    let mut rows = recipients.query(params![version, monday, monday + Days::new(7)])?;
     let mut insert =
         tx.prepare("INSERT INTO deliveries(version,user_id,part,channel,body) VALUES (?,?,?,?,?)")?;
     let mut email = String::new();
@@ -32,13 +66,7 @@ pub fn enqueue(
         let uid: i64 = row.get(0)?;
         if user != uid {
             if !email.is_empty() {
-                insert.execute(params![
-                    new.version,
-                    user,
-                    0,
-                    "email",
-                    schedule::html(&email)
-                ])?;
+                insert.execute(params![version, user, 0, "email", schedule::html(&email)])?;
                 email.clear();
             }
             user = uid;
@@ -52,17 +80,20 @@ pub fn enqueue(
             _ => anyhow::bail!("invalid entity"),
         };
         let name: String = row.get(4)?;
-        let next = row.get::<_, NaiveDate>(5)? != monday;
-        let answer = new.answer(kind, &name, date, next, time);
-        if answer == old.answer(kind, &name, date, next, time) {
-            continue;
-        }
-        let period = if next {
+        let week: NaiveDate = row.get(5)?;
+        let period = if week != monday {
             "следующую"
         } else {
             "текущую"
         };
-        let title = format!("Изменения в расписании на {period} неделю для {target} {name}");
+        let key = Key(kind, name, week);
+        let Some(((key, _), answer)) = notices.0.get_key_value(&(key, time)) else {
+            continue;
+        };
+        let title = format!(
+            "Изменения в расписании на {period} неделю для {target} {}",
+            key.1
+        );
         if platform == "email" {
             writeln!(email, "{title}\n{answer}\n")?;
         } else {
@@ -76,19 +107,13 @@ pub fn enqueue(
                 format!("➡ {answer}")
             };
             for message in [format!("➡ {title}"), body] {
-                insert.execute(params![new.version, user, part, channel, message])?;
+                insert.execute(params![version, user, part, channel, message])?;
                 part += 1;
             }
         }
     }
     if !email.is_empty() {
-        insert.execute(params![
-            new.version,
-            user,
-            0,
-            "email",
-            schedule::html(&email)
-        ])?;
+        insert.execute(params![version, user, 0, "email", schedule::html(&email)])?;
     }
     Ok(())
 }

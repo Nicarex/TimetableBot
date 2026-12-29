@@ -1,0 +1,10 @@
+[Unit]
+Description=Check TimetableBot master for a successful release
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=3min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
