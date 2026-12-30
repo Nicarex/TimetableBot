@@ -174,6 +174,29 @@ fn body(message: &mail_parser::Message<'_>) -> String {
     message.body_text(0).unwrap_or_default().into_owned()
 }
 
+// Text MIME parts have already undergone charset conversion in contents().
+// Decode only the transfer encoding so lesson::read validates the original bytes.
+fn csv_bytes<'a>(
+    raw: &'a [u8],
+    part: &mail_parser::MessagePart<'_>,
+) -> Result<std::borrow::Cow<'a, [u8]>> {
+    use mail_parser::{
+        Encoding,
+        decoders::{base64::base64_decode, quoted_printable::quoted_printable_decode},
+    };
+    ensure!(!part.is_encoding_problem, "invalid CSV transfer encoding");
+    let bytes = raw
+        .get(part.offset_body as usize..part.offset_end as usize)
+        .context("invalid CSV MIME offsets")?;
+    Ok(match part.encoding {
+        Encoding::None => bytes.into(),
+        Encoding::Base64 => base64_decode(bytes).context("invalid CSV base64")?.into(),
+        Encoding::QuotedPrintable => quoted_printable_decode(bytes)
+            .context("invalid CSV quoted-printable")?
+            .into(),
+    })
+}
+
 async fn import(
     store: &Store,
     msg: &mail_parser::Message<'_>,
@@ -215,8 +238,11 @@ async fn import(
             "unexpected attachment"
         );
         let path = dir.path().join(format!("{n}.csv"));
-        crate::telemetry::request("csv.attachment", tokio::fs::write(&path, part.contents()))
-            .await?;
+        crate::telemetry::request(
+            "csv.attachment",
+            tokio::fs::write(&path, csv_bytes(&msg.raw_message, part)?),
+        )
+        .await?;
         files.push(path.to_str().context("invalid temp path")?.to_owned());
     }
     let attachments = files.len();
@@ -467,6 +493,24 @@ mod tests {
             [Action::User(Command::Week(_, false))]
         ));
         assert_eq!(actions("Send", "текущая и следующая").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn text_csv_preserves_windows_1251() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(crate::Database::open(dir.path().into()).await?).await?;
+        let header = "Group;Date;Les;Subg;Name;Subj_type;Themas;Subject;Aud";
+        for (i, (charset, encoding, data)) in [
+            ("", "base64", "R3JvdXA7RGF0ZTtMZXM7U3ViZztOYW1lO1N1YmpfdHlwZTtUaGVtYXM7U3ViamVjdDtBdWQK\r\nwCAxMDE7NS0wMi0yMDI0OzE7MDvP5fLw7uIgzy7PLjvLyjs7wOvj5eHw4Dsg4PPkLiAxMgo=".to_owned()),
+            ("; charset=windows-1251", "quoted-printable", format!("{header}\r\nA;5-02-2024;1;0;;LK;;=C0=EB=E3=E5=E1=F0=E0;12")),
+            ("", "8bit", format!("{header}\r\nA;5-02-2024;1;0;;LK;;Алгебра;12")),
+        ].into_iter().enumerate() {
+            let raw = format!("Message-ID: <text{i}@example.org>\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/csv{charset}\r\nContent-Disposition: attachment; filename=1.csv\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{data}\r\n--test--\r\n");
+            let bytes = encoding_rs::WINDOWS_1251.encode(&raw).0;
+            process_csv(&store, &CsvPolicy::GmailLabel(1), &bytes, source(i as u32+1)).await?;
+            assert_eq!(store.active.load().lessons[0].subject, "Алгебра");
+        }
+        Ok(())
     }
 
     #[tokio::test]
