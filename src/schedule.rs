@@ -8,9 +8,13 @@ use chrono::{Datelike, Days, NaiveDate, Utc};
 
 use crate::lesson::Lesson;
 
-pub fn today() -> NaiveDate {
+pub fn now() -> chrono::NaiveDateTime {
     // Moscow has used UTC+03 year-round since 2014.
-    (Utc::now() + chrono::TimeDelta::hours(3)).date_naive()
+    (Utc::now() + chrono::TimeDelta::hours(3)).naive_utc()
+}
+
+pub fn today() -> NaiveDate {
+    now().date()
 }
 
 pub fn monday(date: NaiveDate) -> NaiveDate {
@@ -74,15 +78,57 @@ struct Week {
 pub struct Snapshot {
     pub version: i64,
     pub lessons: Vec<Lesson>,
+    order: Vec<usize>,
     weeks: HashMap<Key, Week>,
     pub names: BTreeSet<(Kind, String)>,
 }
 
 impl Snapshot {
+    // The CSV has no semester identifier. Only its inclusive date range
+    // replaces old rows. Both inputs are sorted by day, then lesson fields.
+    pub fn merge_export(&self, rows: Vec<Lesson>, order: Vec<usize>) -> (Vec<Lesson>, Vec<usize>) {
+        let first = rows.first().expect("validated nonempty export").day;
+        let last = rows.last().unwrap().day;
+        let left = self.lessons.partition_point(|r| r.day < first);
+        let right = self.lessons.partition_point(|r| r.day <= last);
+        if left == 0 && right == self.lessons.len() {
+            return (rows, order);
+        }
+
+        // Compact retained source positions to a permutation for active_order.
+        // Old and incoming rows never share a day, so only relative order matters.
+        let mut removed = vec![false; self.order.len()];
+        for &i in &self.order[left..right] {
+            removed[i] = true;
+        }
+        let mut next = rows.len();
+        let rank: Vec<_> = removed
+            .into_iter()
+            .map(|removed| {
+                let value = next;
+                next += usize::from(!removed);
+                value
+            })
+            .collect();
+        let retained = |i: &usize| rank[*i];
+        let merged_order = self.order[..left]
+            .iter()
+            .map(retained)
+            .chain(order)
+            .chain(self.order[right..].iter().map(retained))
+            .collect();
+        let mut merged = Vec::with_capacity(next);
+        merged.extend_from_slice(&self.lessons[..left]);
+        merged.extend(rows);
+        merged.extend_from_slice(&self.lessons[right..]);
+        (merged, merged_order)
+    }
+
     pub fn build(version: i64, lessons: Vec<Lesson>, order: Vec<usize>, date: NaiveDate) -> Self {
         let mut result = Self {
             version,
             lessons,
+            order,
             weeks: HashMap::new(),
             names: BTreeSet::new(),
         };
@@ -98,12 +144,12 @@ impl Snapshot {
                 week.workload = week.indices.clone();
                 week.workload.sort_unstable_by_key(|&i| {
                     let r = &result.lessons[i];
-                    (r.day, r.slot, order[i])
+                    (r.day, r.slot, result.order[i])
                 });
             }
             week.indices.sort_unstable_by_key(|&i| {
                 let r = &result.lessons[i];
-                (r.day, r.slot, &r.group, r.subgroup, order[i])
+                (r.day, r.slot, &r.group, r.subgroup, result.order[i])
             });
         }
         let start = monday(date);
@@ -195,6 +241,16 @@ pub const TIMES: [&str; 6] = [
     "18:05-19:35",
 ];
 
+fn lesson_end(slot: u8) -> chrono::NaiveTime {
+    static ENDS: std::sync::LazyLock<[chrono::NaiveTime; 6]> = std::sync::LazyLock::new(|| {
+        TIMES.map(|interval| {
+            let (_, end) = interval.split_once('-').unwrap();
+            chrono::NaiveTime::parse_from_str(end, "%H:%M").unwrap()
+        })
+    });
+    ENDS[usize::from(slot) - 1]
+}
+
 // Python stringifies SQL NULL in group replies. Keep this legacy
 // representation out of the stored data and teacher lookup index.
 fn display(value: &str) -> &str {
@@ -260,7 +316,13 @@ fn write_slot<'a>(
 }
 
 impl Snapshot {
-    pub fn notification(&self, old: &Self, key: &Key, time: bool) -> Option<String> {
+    pub fn notification(
+        &self,
+        old: &Self,
+        key: &Key,
+        time: bool,
+        at: chrono::NaiveDateTime,
+    ) -> Option<String> {
         let mut slots = BTreeMap::new();
         for (side, snapshot) in [old, self].into_iter().enumerate() {
             let Some(week) = snapshot.weeks.get(key) else {
@@ -281,7 +343,11 @@ impl Snapshot {
         }
         let mut out = String::new();
         for ((day, slot), [before, after]) in slots {
-            if before == after {
+            if day < at.date() || before == after {
+                continue;
+            }
+            let interval = TIMES[usize::from(slot) - 1];
+            if day == at.date() && at.time() >= lesson_end(slot) {
                 continue;
             }
             if out.is_empty() {
@@ -289,7 +355,7 @@ impl Snapshot {
             }
             write!(out, "\n\n{} · {slot}-я пара", day.format("%d.%m.%Y")).unwrap();
             if time {
-                write!(out, " · {}", TIMES[usize::from(slot) - 1]).unwrap();
+                write!(out, " · {interval}").unwrap();
             }
             match (before, after) {
                 (Some(a), Some(b)) => write!(out, "\nБыло: {a}\nСтало: {b}"),

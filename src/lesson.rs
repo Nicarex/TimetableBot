@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use encoding_rs::WINDOWS_1251;
 
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Lesson {
     pub day: NaiveDate,
     pub slot: u8,

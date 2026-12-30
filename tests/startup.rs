@@ -123,7 +123,9 @@ fn simulate_queue_across_processes() {
         );
         String::from_utf8(result.stdout).unwrap()
     };
-    let date = (chrono::Utc::now() + chrono::TimeDelta::hours(3)).date_naive();
+    // Tomorrow is always in the notification window, even after the last lesson.
+    let date =
+        (chrono::Utc::now() + chrono::TimeDelta::hours(3)).date_naive() + chrono::Days::new(1);
     for (id, subject) in [("one", "Math"), ("two", "Physics")] {
         let csv = format!(
             "Group;Date;Les;Subg;Name;Subj_type;Themas;Subject;Aud\nA101;{};1;0;Smith;L;;{subject}; room\n",
