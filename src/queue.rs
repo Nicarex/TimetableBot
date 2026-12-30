@@ -22,16 +22,16 @@ impl Notices {
         old: &Snapshot,
         new: &Snapshot,
         changes: &BTreeSet<Key>,
-        date: NaiveDate,
+        at: chrono::NaiveDateTime,
     ) -> Self {
-        let start = schedule::monday(date);
+        let start = schedule::monday(at.date());
         let mut texts = HashMap::new();
         for key in changes {
             if key.2 != start && key.2 != start + Days::new(7) {
                 continue;
             }
             for time in [false, true] {
-                if let Some(text) = new.notification(old, key, time) {
+                if let Some(text) = new.notification(old, key, time, at) {
                     texts.insert((Key(key.0, key.1.clone(), key.2), time), text);
                 }
             }

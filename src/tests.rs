@@ -21,10 +21,14 @@ struct Fixture {
     store: Store,
 }
 impl Fixture {
-    async fn new() -> Result<Self> {
+    async fn empty() -> Result<Self> {
         let dir = tempdir()?;
         let store = Store::open(Database::open(dir.path().into()).await?).await?;
-        let f = Self { dir, store };
+        Ok(Self { dir, store })
+    }
+
+    async fn new() -> Result<Self> {
+        let f = Self::empty().await?;
         assert!(f.import("initial", 6, SOURCE).await?);
         Ok(f)
     }
@@ -39,7 +43,7 @@ impl Fixture {
                 id.into(),
                 count,
                 vec![path.to_str().unwrap().into()],
-                date(),
+                crate::schedule::monday(date()),
             )
             .await
     }
@@ -323,7 +327,7 @@ async fn concurrent_reports_are_published_as_complete_files() -> Result<()> {
 
 #[tokio::test]
 async fn unnamed_group_events_are_preserved_without_fake_teachers() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::empty().await?;
     let header = SOURCE.lines().next().unwrap();
     let input = format!(
         "{header}\nА101;5-02-2024;1;0;;;;Практика; \nА101;5-02-2024;2;0; ;Экз.; ;Анализ; зал\n"
@@ -341,12 +345,15 @@ async fn unnamed_group_events_are_preserved_without_fake_teachers() -> Result<()
 
 #[tokio::test]
 async fn source_order_breaks_ties_across_restarts() -> Result<()> {
-    let f = Fixture::new().await?;
+    let f = Fixture::empty().await?;
     let header = SOURCE.lines().next().unwrap();
     let input = format!(
         "{header}\nБ102;5-02-2024;1;0;Петров П.П.;ГК;;Б; зал\nА101;5-02-2024;1;0;Петров П.П.;ЛК;;А; зал\nА101;5-02-2024;1;0;Иванов;ПЗ;;В; зал\n"
     );
     f.import("parallel", 3, &input).await?;
+    // Import a different period and verify retained tie-breaks after reopening.
+    let later = format!("{header}\nБ102;1-03-2024;2;0;Другой;ЛК;;Тест; зал");
+    f.import("later", 1, &later).await?;
     let reopened = Store::open(Database::open(f.dir.path().into()).await?).await?;
     let snapshot = reopened.active.load();
     assert!(

@@ -53,7 +53,7 @@ impl Store {
         expected: usize,
         files: Vec<String>,
     ) -> Result<bool> {
-        self.import_on(message, expected, files, schedule::today())
+        self.import_snapshot(message, Some(expected), files, schedule::now(), None)
             .await
     }
 
@@ -64,7 +64,7 @@ impl Store {
         files: Vec<String>,
         date: chrono::NaiveDate,
     ) -> Result<bool> {
-        self.import_snapshot(message, expected.into(), files, date, None)
+        self.import_snapshot(message, expected.into(), files, date.into(), None)
             .await
     }
 
@@ -73,7 +73,7 @@ impl Store {
         message: String,
         expected: Option<usize>,
         files: Vec<String>,
-        date: chrono::NaiveDate,
+        at: chrono::NaiveDateTime,
         source: Option<(CsvInbox, u32)>,
     ) -> Result<bool> {
         ensure!(!message.trim().is_empty(), "empty message ID");
@@ -112,9 +112,11 @@ impl Store {
             return Ok(false);
         };
 
+        let date = at.date();
         let (previous, prepared) = crate::telemetry::blocking("schedule.prepare", move || {
             let (rows, order) =
                 crate::telemetry::sync("csv.parse", || lesson::read(&files, expected))?;
+            let (rows, order) = previous.merge_export(rows, order);
             if crate::telemetry::measure("schedule.compare", || rows == previous.lessons) {
                 return Ok((previous, None));
             }
@@ -131,7 +133,7 @@ impl Store {
                 Snapshot::build(0, rows, order, date)
             });
             let notices = crate::telemetry::measure("notifications.prepare", || {
-                crate::queue::Notices::prepare(&previous, &snapshot, &changes, date)
+                crate::queue::Notices::prepare(&previous, &snapshot, &changes, at)
             });
             Ok((previous, Some((snapshot, positions, changes, notices))))
         })

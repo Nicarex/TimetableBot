@@ -481,7 +481,9 @@ async fn shared_lecture_moved_to_sunday_is_one_change_per_slot() -> Result<()> {
     let f = setup(&[]).await?;
     f.store.user("discord", "1", Subscribe(NAME.into())).await?;
     let moved = SOURCE.replace("5-02-2024;1;", "11-02-2024;6;");
-    f.import("sunday", 6, &moved).await?;
+    // A different group still has a lesson on Monday, so the export covers the old slot.
+    let moved = format!("{moved}\nВ103;5-02-2024;2;0;Другой;ЛК;;Тест; зал");
+    f.import("sunday", 7, &moved).await?;
     let db = &f.store.db;
     assert_eq!(db.status().await?, "discord pending 2\n");
     assert!(db.dispatch_one(async |_| Delivered).await?);
@@ -489,6 +491,125 @@ async fn shared_lecture_moved_to_sunday_is_one_change_per_slot() -> Result<()> {
     assert_eq!(
         body,
         "Преподаватель Петров П.П.\n\n05.02.2024 · 1-я пара · 09:00-10:30\nОтменено: (ЛК) Алгебра ауд. 12 А101 гр. Б102 гр.\n\n11.02.2024 · 6-я пара · 18:05-19:35\nДобавлено: (ЛК) Алгебра ауд. 12 А101 гр. Б102 гр."
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn semester_rollover_preserves_december_and_replaces_overlapping_january() -> Result<()> {
+    let f = Fixture::empty().await?;
+    let header = SOURCE.lines().next().unwrap();
+    let old = format!(
+        "{header}\nА101;28-12-2026;1;0;Тест;ЛК;;Экзамен; зал\nА101;30-12-2026;4;0;Тест;ПЗ;;Практика; зал\nА101;11-01-2027;1;0;Тест;ЛК;;Старое; зал"
+    );
+    let new = format!(
+        "{header}\nА101;11-01-2027;1;0;Тест;ЛК;;Новое; зал\nА101;30-07-2027;2;0;Тест;ЛК;;Конец; зал"
+    );
+    let at = NaiveDate::from_ymd_opt(2026, 12, 30)
+        .unwrap()
+        .and_hms_opt(13, 21, 0)
+        .unwrap();
+    let path = f.dir.path().join("input.csv");
+    let files = vec![path.display().to_string()];
+    fs::write(&path, WINDOWS_1251.encode(&old).0)?;
+    f.store
+        .import_snapshot("old".into(), Some(3), files.clone(), at, None)
+        .await?;
+    f.store
+        .user("telegram", "1", Subscribe(GROUP.into()))
+        .await?;
+    f.store.user("email", "1", Subscribe("Тест".into())).await?;
+    fs::write(&path, WINDOWS_1251.encode(&new).0)?;
+    assert!(
+        f.store
+            .import_snapshot("new".into(), Some(2), files.clone(), at, None)
+            .await?
+    );
+    assert_eq!(f.store.db.status().await?, "empty\n");
+    assert!(
+        f.changes()
+            .await?
+            .iter()
+            .all(|(_, _, week)| week.as_str() >= "2027-01-11")
+    );
+    let reopened = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    assert!(
+        !reopened
+            .import_snapshot("again".into(), Some(2), files, at, None)
+            .await?
+    );
+    let s = reopened.active.load();
+    assert_eq!(s.lessons.len(), 4);
+    let week = s.answer(Group, GROUP, at.date(), false, true);
+    assert!(week.contains("Экзамен") && week.contains("Практика"));
+    assert_eq!(s.lessons[2].subject, "Новое");
+    Ok(())
+}
+
+#[tokio::test]
+async fn past_slots_are_updated_without_notifying_even_at_exact_end() -> Result<()> {
+    let f = setup(&["email"]).await?;
+    let path = f.dir.path().join("input.csv");
+    let files = vec![path.display().to_string()];
+    let at = date().and_hms_opt(12, 15, 0).unwrap();
+    let updated = changed().replace("Анализ", "История");
+    fs::write(&path, WINDOWS_1251.encode(&updated).0)?;
+    assert!(
+        f.store
+            .import_snapshot("past".into(), Some(6), files.clone(), at, None)
+            .await?
+    );
+    assert_eq!(f.store.db.status().await?, "empty\n");
+    assert!(
+        f.store
+            .active
+            .load()
+            .answer(Group, GROUP, date(), false, true)
+            .contains("История")
+    );
+    let updated = updated
+        .replace("История", "Информатика")
+        .replace("12-02-2024;3", "12-02-2024;4");
+    fs::write(&path, WINDOWS_1251.encode(&updated).0)?;
+    f.store
+        .import_snapshot("mixed".into(), Some(6), files, at, None)
+        .await?;
+    let body = f.store.db.claim(None).await?.unwrap().body;
+    assert!(!body.contains("07.02.2024"));
+    assert!(
+        body.contains("12.02.2024") && body.contains("Отменено:") && body.contains("Добавлено:")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn middle_day_replacement_keeps_both_edges_and_notifies_before_end() -> Result<()> {
+    let f = setup(&["email"]).await?;
+    let path = f.dir.path().join("input.csv");
+    let input = format!(
+        "{}\nА101;7-02-2024;2;0;Тест;ПЗ;;История; зал",
+        SOURCE.lines().next().unwrap()
+    );
+    fs::write(&path, WINDOWS_1251.encode(&input).0)?;
+    let at = date().and_hms_opt(12, 14, 59).unwrap();
+    f.store
+        .import_snapshot(
+            "middle".into(),
+            Some(1),
+            vec![path.display().to_string()],
+            at,
+            None,
+        )
+        .await?;
+    let body = f.store.db.claim(None).await?.unwrap().body;
+    assert!(body.contains("07.02.2024") && body.contains("История"));
+    assert!(!body.contains("Отменено:"));
+    let reopened = Store::open(Database::open(f.dir.path().into()).await?).await?;
+    let s = reopened.active.load();
+    assert_eq!(s.lessons.len(), 5);
+    assert!(
+        s.answer(Group, GROUP, date(), true, true)
+            .contains("Алгебра")
     );
     Ok(())
 }

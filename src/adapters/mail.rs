@@ -248,7 +248,7 @@ async fn import(
     let attachments = files.len();
     crate::telemetry::number("attachments", attachments as i64);
     let changed = store
-        .import_snapshot(id.into(), rows, files, today(), Some(source))
+        .import_snapshot(id.into(), rows, files, crate::schedule::now(), Some(source))
         .await?;
     crate::telemetry::measure("csv.cleanup", || drop(dir));
     let snapshot = store.active.load();
