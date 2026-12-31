@@ -66,7 +66,7 @@ fn classify(status: u16, v: &Value) -> Outcome {
 async fn response(operation: &'static str, request: RequestBuilder) -> Result<Value, Outcome> {
     crate::telemetry::request("http.request", async {
         crate::telemetry::tag("operation", operation);
-        let result = response_inner(request).await;
+        let result = response_inner(operation, request).await;
         if let Err(outcome) = &result {
             crate::telemetry::tag(
                 "outcome",
@@ -83,43 +83,103 @@ async fn response(operation: &'static str, request: RequestBuilder) -> Result<Va
     .await
 }
 
-async fn response_inner(request: RequestBuilder) -> Result<Value, Outcome> {
-    let r = request
-        .send()
-        .with_context(crate::telemetry::child("http.send_and_wait"))
-        .await
-        .map_err(|err| {
-            crate::telemetry::tag(
-                "error.type",
-                if err.is_timeout() {
-                    "timeout"
-                } else if err.is_connect() {
-                    "connect"
-                } else {
-                    "transport"
-                },
+fn error_type(err: &reqwest::Error) -> &'static str {
+    if err.is_builder() {
+        "builder"
+    } else if err.is_timeout() {
+        "timeout"
+    } else if err.is_connect() {
+        "connect"
+    } else if err.is_decode() {
+        "decode"
+    } else {
+        "transport"
+    }
+}
+
+async fn response_inner(
+    operation: &'static str,
+    request: RequestBuilder,
+) -> Result<Value, Outcome> {
+    // Empty polls should not produce spans. Collect diagnostics only on failure.
+    let started = std::time::SystemTime::now();
+    let mut status = None;
+    let mut error = None;
+    let mut code = None;
+    let result = async {
+        let r = request
+            .send()
+            .with_context(crate::telemetry::child("http.send_and_wait"))
+            .await
+            .map_err(|err| {
+                error = Some(error_type(&err));
+                Outcome::Retry
+            })?;
+        let http = r.status().as_u16();
+        status = Some(http);
+        let value = if http == 204 {
+            Value::Null
+        } else {
+            match r
+                .json::<Value>()
+                .with_context(crate::telemetry::child("http.read_json"))
+                .await
+            {
+                Ok(v) => v,
+                Err(err) if http < 300 => {
+                    error = Some(error_type(&err));
+                    return Err(Outcome::Retry);
+                }
+                Err(_) => Value::Null,
+            }
+        };
+        code = value["error"]["error_code"].as_i64();
+        if operation == "vk.upload" && http == 404 {
+            return Err(Outcome::Retry);
+        }
+        match classify(http, &value) {
+            Outcome::Delivered => Ok(value),
+            other => Err(other),
+        }
+    }
+    .await;
+    let _poll = (operation == "vk.poll" && result.is_err()).then(|| {
+        let guard = crate::telemetry::elapsed(operation, started).attach();
+        crate::telemetry::failed();
+        tracing::warn!(
+            event = "poll_failed",
+            operation,
+            http_status = status,
+            error_type = error,
+            vk_error_code = code,
+            "Background request failed"
+        );
+        guard
+    });
+    if let Some(status) = status {
+        crate::telemetry::number("http.status_code", status.into());
+    }
+    if let Some(code) = code {
+        crate::telemetry::number("vk.error_code", code);
+    }
+    if let Some(error) = error {
+        crate::telemetry::tag("error.type", error);
+    }
+    result
+}
+
+fn upload_token(data: &Value) -> Result<&str, Outcome> {
+    data["file"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            crate::telemetry::tag("error.type", "invalid_upload_response");
+            tracing::warn!(
+                event = "vk_upload_invalid",
+                "Missing or invalid VK upload token"
             );
             Outcome::Retry
-        })?;
-    let status = r.status().as_u16();
-    crate::telemetry::number("http.status_code", status.into());
-    let value = if status == 204 {
-        Value::Null
-    } else {
-        match r
-            .json::<Value>()
-            .with_context(crate::telemetry::child("http.read_json"))
-            .await
-        {
-            Ok(v) => v,
-            Err(_) if status < 300 => return Err(Outcome::Retry),
-            Err(_) => Value::Null,
-        }
-    };
-    match classify(status, &value) {
-        Outcome::Delivered => Ok(value),
-        other => Err(other),
-    }
+        })
 }
 
 async fn upload(path: &Path) -> Result<Part, Outcome> {
@@ -127,6 +187,64 @@ async fn upload(path: &Path) -> Result<Part, Outcome> {
         .await
         .map_err(|_| Outcome::Retry)?;
     Ok(Part::bytes(bytes).file_name(path.file_name().unwrap().to_string_lossy().into_owned()))
+}
+
+// One state per logical message, shared by its attempts. Reserve negative IDs
+// for queued notifications so their IDs survive process restarts.
+pub(super) struct SendState {
+    random_id: i32,
+    attachment: Option<String>,
+}
+
+impl SendState {
+    fn reply() -> Self {
+        use std::sync::{
+            LazyLock,
+            atomic::{AtomicU32, Ordering},
+        };
+        static NEXT: LazyLock<AtomicU32> =
+            LazyLock::new(|| AtomicU32::new(chrono::Utc::now().timestamp_millis() as u32));
+        let id = NEXT.fetch_add(1, Ordering::Relaxed) % i32::MAX as u32;
+        Self {
+            random_id: id as i32 + 1,
+            attachment: None,
+        }
+    }
+
+    pub fn notification(job: i64, part: usize) -> Self {
+        let id = (job as u64).wrapping_add((part as u64).wrapping_mul(0x9e3779b9));
+        Self {
+            random_id: -1 - (id % i32::MAX as u64) as i32,
+            attachment: None,
+        }
+    }
+
+    async fn document(
+        &mut self,
+        upload: impl Future<Output = Result<String, Outcome>>,
+    ) -> Result<&str, Outcome> {
+        if self.attachment.is_none() {
+            self.attachment = Some(upload.await?);
+        }
+        Ok(self.attachment.as_deref().expect("saved attachment"))
+    }
+}
+
+async fn send_files<'a, F: Future<Output = Result<()>>>(
+    files: &'a [PathBuf],
+    mut send: impl FnMut(usize, &'a Path) -> F,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (index, path) in files.iter().enumerate() {
+        if send(index, path).await.is_err() {
+            missing.push(
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("№{}", index + 1)),
+            );
+        }
+    }
+    missing
 }
 
 impl Bot {
@@ -147,6 +265,7 @@ impl Bot {
             method,
             self.http
                 .post(format!("https://api.vk.com/method/{method}"))
+                .timeout(Duration::from_secs(15))
                 .form(&params),
         )
         .await?;
@@ -167,11 +286,12 @@ impl Bot {
             "vk.upload",
             self.http
                 .post(url)
+                .timeout(Duration::from_secs(90))
                 .multipart(Form::new().part("file", upload(path).await?)),
         )
         .await?;
         let saved = self
-            .vk_api("docs.save", json!({"file":data["file"]}))
+            .vk_api("docs.save", json!({"file":upload_token(&data)?}))
             .await?;
         let doc = &saved["doc"];
         Ok(format!(
@@ -188,10 +308,11 @@ impl Bot {
         text: &str,
         file: Option<&Path>,
         menu: Option<&[&str]>,
+        state: &mut SendState,
     ) -> Outcome {
         match crate::telemetry::request(
             "message.send",
-            self.request(platform, peer, text, file, menu),
+            self.request(platform, peer, text, file, menu, state),
         )
         .await
         {
@@ -207,6 +328,7 @@ impl Bot {
         text: &str,
         file: Option<&Path>,
         menu: Option<&[&str]>,
+        state: &mut SendState,
     ) -> Result<Value, Outcome> {
         match platform {
             "telegram" => {
@@ -232,12 +354,12 @@ impl Bot {
                 response("telegram.sendMessage", self.tg("sendMessage").json(&body)).await
             }
             "vk_user" | "vk_chat" => {
-                let mut body = json!({"peer_id":peer,"random_id":0,"message":text});
+                let mut body = json!({"peer_id":peer,"random_id":state.random_id,"message":text});
                 if let Some(keys) = menu {
                     body["keyboard"]=json!(json!({"one_time":false,"buttons":keys.iter().map(|k|[json!({"action":{"type":"text","label":k},"color":"secondary"})]).collect::<Vec<_>>()}).to_string());
                 }
                 if let Some(path) = file {
-                    body["attachment"] = json!(self.vk_doc(peer, path).await?)
+                    body["attachment"] = json!(state.document(self.vk_doc(peer, path)).await?)
                 }
                 self.vk_api("messages.send", body).await
             }
@@ -301,54 +423,100 @@ impl Bot {
         let count = reply.parts.len();
         crate::telemetry::number("reply.parts", count as i64);
         crate::telemetry::number("reply.files", reply.files.len() as i64);
-        for (i, (text, file)) in reply
-            .parts
-            .iter()
-            .map(|s| (s.as_str(), None))
-            .chain(reply.files.iter().map(|p| ("", Some(p.as_path()))))
-            .enumerate()
-        {
+        for (i, text) in reply.parts.iter().enumerate() {
             let menu = if i + 1 == count { reply.menu } else { None };
-            for attempt in 0..3 {
-                let outcome = async {
-                    crate::telemetry::number("attempt", attempt + 1);
-                    crate::telemetry::number("part", i as i64 + 1);
-                    let result = self.send(chat.platform, &peer, text, file, menu).await;
-                    if !matches!(result, Outcome::Delivered) {
-                        crate::telemetry::failed();
-                    }
-                    result
+            self.send_part(chat, &peer, text, None, menu, i + 1).await?;
+        }
+        let missing = send_files(&reply.files, |i, path| {
+            self.send_part(chat, &peer, "", Some((i + 1, path)), None, count + i + 1)
+        })
+        .await;
+        if !missing.is_empty() {
+            crate::telemetry::number("reply.failed_files", missing.len() as i64);
+            let notice = format!(
+                "Не удалось отправить следующие файлы. Попробуйте запросить их позже:\n{}",
+                missing.join("\n")
+            );
+            for (i, text) in chunks(&notice, limit(chat.platform))
+                .into_iter()
+                .enumerate()
+            {
+                self.send_part(
+                    chat,
+                    &peer,
+                    text,
+                    None,
+                    None,
+                    count + reply.files.len() + i + 1,
+                )
+                .await?;
+            }
+            anyhow::bail!("incomplete attachment delivery");
+        }
+        Ok(())
+    }
+
+    async fn send_part(
+        &self,
+        chat: &Chat,
+        peer: &str,
+        text: &str,
+        file: Option<(usize, &Path)>,
+        menu: Option<&[&str]>,
+        part: usize,
+    ) -> Result<()> {
+        let mut state = SendState::reply();
+        for attempt in 0..3 {
+            let outcome = async {
+                crate::telemetry::number("attempt", attempt + 1);
+                crate::telemetry::number("part", part as i64);
+                if let Some((index, _)) = file {
+                    crate::telemetry::number("file.index", index as i64);
                 }
-                .with_context(crate::telemetry::child("reply.attempt"))
-                .await;
-                match outcome {
-                    Outcome::Delivered => break,
-                    Outcome::Limited(s) if attempt < 2 => {
-                        tracing::warn!(
-                            event = "reply_retry",
-                            request_id = chat.request.id,
-                            platform = chat.platform,
-                            attempt = attempt + 1,
-                            "Rate limited"
-                        );
-                        sleep(Duration::from_secs(s.into()))
-                            .with_context(crate::telemetry::child("reply.rate_limit_backoff"))
-                            .await
-                    }
-                    Outcome::Retry if attempt < 2 => {
-                        tracing::warn!(
-                            event = "reply_retry",
-                            request_id = chat.request.id,
-                            platform = chat.platform,
-                            attempt = attempt + 1,
-                            "Retrying reply"
-                        );
-                        sleep(Duration::from_secs(2))
-                            .with_context(crate::telemetry::child("reply.retry_backoff"))
-                            .await
-                    }
-                    _ => anyhow::bail!("delivery failed"),
+                let result = self
+                    .send(
+                        chat.platform,
+                        peer,
+                        text,
+                        file.map(|(_, path)| path),
+                        menu,
+                        &mut state,
+                    )
+                    .await;
+                if !matches!(result, Outcome::Delivered) {
+                    crate::telemetry::failed();
                 }
+                result
+            }
+            .with_context(crate::telemetry::child("reply.attempt"))
+            .await;
+            match outcome {
+                Outcome::Delivered => break,
+                Outcome::Limited(s) if attempt < 2 => {
+                    tracing::warn!(
+                        event = "reply_retry",
+                        request_id = chat.request.id,
+                        platform = chat.platform,
+                        attempt = attempt + 1,
+                        "Rate limited"
+                    );
+                    sleep(Duration::from_secs(s.into()))
+                        .with_context(crate::telemetry::child("reply.rate_limit_backoff"))
+                        .await
+                }
+                Outcome::Retry if attempt < 2 => {
+                    tracing::warn!(
+                        event = "reply_retry",
+                        request_id = chat.request.id,
+                        platform = chat.platform,
+                        attempt = attempt + 1,
+                        "Retrying reply"
+                    );
+                    sleep(Duration::from_secs(2))
+                        .with_context(crate::telemetry::child("reply.retry_backoff"))
+                        .await
+                }
+                _ => anyhow::bail!("delivery failed"),
             }
         }
         Ok(())
@@ -360,6 +528,7 @@ impl Bot {
             let offset = replies.telegram_offset().await?;
             let started = std::time::SystemTime::now();
             let result = response_inner(
+                "telegram.poll",
                 self.tg("getUpdates")
                     .json(&json!({"offset":offset,"timeout":20,"allowed_updates":["message"]})),
             )
@@ -402,60 +571,43 @@ impl Bot {
 
     pub(super) async fn vk(self: Arc<Self>) -> Result<()> {
         let mut replies = Replies::new();
+        let mut session = vk_poll::Session::default();
         loop {
-            if self.vk_poll(&mut replies).await.is_err() {
-                tracing::warn!("VK reconnecting");
-                sleep(Duration::from_secs(5)).await
+            if session.needs_server() {
+                let connected = crate::telemetry::request("vk.connect", async {
+                    let server = self
+                        .vk_api("groups.getLongPollServer", json!({"group_id":self.group}))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("VK server"))?;
+                    session.connect(&server)
+                })
+                .await;
+                if connected.is_err() {
+                    tracing::warn!("VK Long Poll refresh failed");
+                    sleep(session.retry()).await;
+                    continue;
+                }
             }
-        }
-    }
-    async fn vk_poll(self: &Arc<Self>, replies: &mut Replies) -> Result<()> {
-        let server = crate::telemetry::request("vk.connect", async {
-            let server = self
-                .vk_api("groups.getLongPollServer", json!({"group_id":self.group}))
-                .await
-                .map_err(|_| anyhow::anyhow!("VK server"))?;
-            ensure!(
-                server["server"]
-                    .as_str()
-                    .is_some_and(|url| url.starts_with("https://"))
-            );
-            Ok::<_, anyhow::Error>(server)
-        })
-        .await?;
-        let url = server["server"].as_str().context("server")?;
-        ensure!(url.starts_with("https://"));
-        let mut ts = server["ts"].clone();
-        loop {
             let started = std::time::SystemTime::now();
-            let data = response_inner(
-                self.http
-                    .get(url)
-                    .query(&json!({"act":"a_check","key":server["key"],"ts":ts,"wait":20})),
-            )
-            .await
-            .map_err(|_| {
+            let data = match response_inner("vk.poll", session.request(&self.http)).await {
+                Ok(data) => data,
+                Err(outcome) => {
+                    let delay = session.retry();
+                    let delay = match outcome {
+                        Outcome::Limited(s) => delay.max(Duration::from_secs(s.into())),
+                        _ => delay,
+                    };
+                    sleep(delay).await;
+                    continue;
+                }
+            };
+            let Ok(updates) = session.accept(&data, started) else {
                 crate::telemetry::poll_error("vk.poll", started);
-                anyhow::anyhow!("VK poll")
-            })?;
-            if data.get("failed").is_some()
-                || !data["updates"].is_array()
-                || data.get("ts").is_none()
-            {
-                crate::telemetry::poll_error("vk.poll", started);
-            } else if data["updates"].as_array().is_some_and(|v| !v.is_empty()) {
-                let _guard = crate::telemetry::elapsed("vk.poll", started).attach();
-                crate::telemetry::number(
-                    "updates",
-                    data["updates"].as_array().map_or(0, Vec::len) as i64,
-                );
-            }
-            ts = data.get("ts").context("missing ts")?.clone();
-            if data["failed"] == 1 {
+                sleep(session.retry()).await;
                 continue;
-            }
+            };
             let received = Instant::now();
-            for update in data["updates"].as_array().context("missing updates")? {
+            for update in updates {
                 if let Some(chat) = Chat::vk(update, self.group) {
                     let bot = self.clone();
                     replies
@@ -571,6 +723,9 @@ async fn local_http_handles_empty_ack_and_api_errors() -> Result<()> {
             ),
             ("200 OK", r#"{"error":{"error_code":15}}"#),
             ("200 OK", "bad JSON"),
+            ("404 Not Found", ""),
+            ("404 Not Found", ""),
+            ("500 Internal Server Error", ""),
         ] {
             let (mut socket, _) = listener.accept()?;
             let mut buf = [0; 4096];
@@ -601,6 +756,86 @@ async fn local_http_handles_empty_ack_and_api_errors() -> Result<()> {
         response("test", client.get(&url)).await,
         Err(Outcome::Retry)
     ));
+    assert!(matches!(
+        response("vk.upload", client.get(&url)).await,
+        Err(Outcome::Retry)
+    ));
+    assert!(matches!(
+        response("docs.save", client.get(&url)).await,
+        Err(Outcome::Rejected)
+    ));
+    assert!(matches!(
+        response("vk.upload", client.get(&url)).await,
+        Err(Outcome::Retry)
+    ));
     server.await??;
     Ok(())
+}
+
+#[test]
+fn rejects_missing_or_malformed_upload_tokens() {
+    for data in [
+        json!({}),
+        json!({"file":null}),
+        json!({"file":"  "}),
+        json!({"file":{"error":"bad"}}),
+    ] {
+        assert!(matches!(upload_token(&data), Err(Outcome::Retry)));
+    }
+    assert!(matches!(
+        upload_token(&json!({"file":"saved"})),
+        Ok("saved")
+    ));
+}
+
+#[tokio::test]
+async fn vk_retries_reuse_saved_document_and_message_id() {
+    let mut state = SendState::reply();
+    let id = state.random_id;
+    assert_ne!(id, 0);
+    assert!(matches!(
+        state.document(async { Err(Outcome::Retry) }).await,
+        Err(Outcome::Retry)
+    ));
+    assert!(matches!(
+        state.document(async { Ok("doc1_2".into()) }).await,
+        Ok("doc1_2")
+    ));
+    assert!(matches!(
+        state.document(async { panic!("already saved") }).await,
+        Ok("doc1_2")
+    ));
+    assert_eq!(id, state.random_id);
+    assert_ne!(id, SendState::reply().random_id);
+    let queued = SendState::notification(42, 0).random_id;
+    assert_ne!(queued, 0);
+    assert_eq!(queued, SendState::notification(42, 0).random_id);
+    assert_ne!(queued, SendState::notification(42, 1).random_id);
+    assert_ne!(queued, SendState::notification(43, 0).random_id);
+}
+
+#[tokio::test]
+async fn sends_remaining_files_and_reports_only_failed_names() {
+    let files = ["dir/a.xlsx", "dir/b.xlsx", "dir/c.xlsx", "dir/d.xlsx"].map(PathBuf::from);
+    let mut attempted = Vec::new();
+    let missing = send_files(&files, |i, _| {
+        attempted.push(i);
+        std::future::ready(if i % 2 == 0 {
+            Err(anyhow::anyhow!("rejected"))
+        } else {
+            Ok(())
+        })
+    })
+    .await;
+    assert_eq!(attempted, [0, 1, 2, 3]);
+    assert_eq!(missing, ["a.xlsx", "c.xlsx"]);
+}
+
+#[test]
+fn distinguishes_local_request_builder_failures() {
+    let error = reqwest::Client::new()
+        .post("invalid url")
+        .build()
+        .unwrap_err();
+    assert_eq!(error_type(&error), "builder");
 }

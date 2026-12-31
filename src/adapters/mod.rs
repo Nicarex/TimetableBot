@@ -5,6 +5,7 @@ mod health;
 mod logging;
 mod mail;
 mod transport;
+mod vk_poll;
 
 use crate::{
     Store,
@@ -51,6 +52,7 @@ pub async fn serve(root: PathBuf) -> Result<()> {
                 http: crate::telemetry::sync("http.client", || {
                     reqwest::Client::builder()
                         .user_agent("DiscordBot (https://github.com/Nicarex/TimetableBot, 0.1.0)")
+                        .connect_timeout(Duration::from_secs(10))
                         .timeout(Duration::from_secs(35))
                         .redirect(reqwest::redirect::Policy::none())
                         .build()
@@ -112,8 +114,14 @@ impl Bot {
                 let Ok(peer) = peer_id(&job.platform, &job.recipient) else {
                     return Outcome::Rejected;
                 };
-                for part in chunks(&job.body, limit(&job.platform)) {
-                    let result = self.send(&job.platform, &peer, part, None, None).await;
+                for (index, part) in chunks(&job.body, limit(&job.platform))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut state = transport::SendState::notification(job.id, index);
+                    let result = self
+                        .send(&job.platform, &peer, part, None, None, &mut state)
+                        .await;
                     if !matches!(result, Outcome::Delivered) {
                         return result;
                     }
